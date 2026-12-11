@@ -53,7 +53,11 @@ type
     function Complete: Boolean;
   end;
 
-  TPCMAudioBackendApple = class(TInterfacedObject, IPCMAudioBackend)
+  {$IF Defined(MACOS) and not Defined(IOS)}
+  TAppleInputCallback = procedure(UserData, Queue: Pointer; Buffer: PAppleQueueBuffer; StartTime: Pointer; PacketCount: Cardinal; Packets: Pointer); cdecl;
+  {$ENDIF}
+
+  TPCMAudioBackendApple = class(TPCMAudioBackendBase, IPCMAudioBackend)
   private
     FApi: TAppleAudioApi;
     FSelectDevice: TAppleSelectDevice;
@@ -74,8 +78,20 @@ type
     procedure CloseDevice;
     procedure Fail(const Operation: string; Code: Integer);
     function EnsureStarted: Boolean;
+    {$IF Defined(MACOS) and not Defined(IOS)}
+    class function SelectQueueDevice(Queue: Pointer; const EndpointId: string): Integer; static;
+    {$ENDIF}
     class procedure BufferReturned(UserData, Queue: Pointer; Buffer: PAppleQueueBuffer); static; cdecl;
   public
+    class function BackendKind: TPCMAudioBackendKind; override;
+    class function CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend; override;
+    {$IF Defined(MACOS) and not Defined(IOS)}
+    class function OpenInputQueue(const EndpointId: string; SampleRate, BufferFrames: Integer; Callback: TAppleInputCallback; UserData: Pointer): Pointer; static;
+    class procedure RecycleInputBuffer(Queue: Pointer; Buffer: PAppleQueueBuffer); static;
+    class procedure CloseInputQueue(Queue: Pointer); static;
+    {$ENDIF}
+    class function SupportsDeviceSelection: Boolean; override;
+    class function ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>; override;
     constructor Create(const AudioFormat: TPCMAudioFormat); overload;
     constructor Create(const AudioFormat: TPCMAudioFormat; const Api: TAppleAudioApi; SelectDevice: TAppleSelectDevice = nil); overload;
     destructor Destroy; override;
@@ -86,9 +102,6 @@ type
   end;
 
 {$IF Defined(MACOS) and not Defined(IOS)}
-type
-  TAppleInputCallback = procedure(UserData, Queue: Pointer; Buffer: PAppleQueueBuffer; StartTime: Pointer; PacketCount: Cardinal; Packets: Pointer); cdecl;
-
 function ListAppleAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 
 function OpenAppleInputQueue(const EndpointId: string; SampleRate, BufferFrames: Integer; Callback: TAppleInputCallback; UserData: Pointer): Pointer;
@@ -105,20 +118,23 @@ uses
   Macapi.CoreAudio, Macapi.CoreFoundation,
   {$ENDIF}
   {$IFDEF IOS}
-  iOSapi.AVFAudio,
+  iOSapi.AVFAudio, Macapi.ObjCRuntime,
   {$ENDIF}
   System.SyncObjs;
 
 const
+  {$IF Defined(MACOS) or Defined(IOS)}
   AudioToolbox = '/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox';
+  {$ENDIF}
+  {$IF Defined(MACOS) and not Defined(IOS)}
+  CoreAudio = '/System/Library/Frameworks/CoreAudio.framework/CoreAudio';
+  {$ENDIF}
+  {$IFDEF IOS}
+  AVFoundation = '/System/Library/Frameworks/AVFoundation.framework/AVFoundation';
+  {$ENDIF}
   // Two emulation blocks provide about 33–46 ms of PCM before AudioQueueStart.
   // This avoids an immediate startup underrun on macOS audio devices.
   START_QUEUE_BLOCKS = 2;
-  {$IFDEF UNDERSCOREIMPORTNAME}
-  _PU = '_';
-  {$ELSE}
-  _PU = '';
-  {$ENDIF}
 
 function ApplePCMFormat(SampleRate, Channels: Integer): TAppleStreamFormat;
 begin
@@ -135,24 +151,71 @@ end;
 
 {$IF Defined(MACOS) or Defined(IOS)}
 
-function AudioQueueNewOutput(Format: PAppleStreamFormat; Callback: TAppleOutputCallback; UserData, RunLoop, RunLoopMode: Pointer; Flags: Cardinal; out Queue: Pointer): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueNewOutput';
-
-function AudioQueueAllocateBuffer(Queue: Pointer; Size: Cardinal; out Buffer: PAppleQueueBuffer): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueAllocateBuffer';
-
-function AudioQueueEnqueueBuffer(Queue: Pointer; Buffer: PAppleQueueBuffer; PacketCount: Cardinal; Packets: Pointer): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueEnqueueBuffer';
-
-function AudioQueueStart(Queue, StartTime: Pointer): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueStart';
-
-function AudioQueueStop(Queue: Pointer; Immediate: Boolean): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueStop';
-
-function AudioQueueDispose(Queue: Pointer; Immediate: Boolean): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueDispose';
+function ActivateAppleSession: Boolean; forward;
 
 {$IF Defined(MACOS) and not Defined(IOS)}
-function AudioQueueNewInput(Format: PAppleStreamFormat; Callback: TAppleInputCallback; UserData, RunLoop, RunLoopMode: Pointer; Flags: Cardinal; out Queue: Pointer): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueNewInput';
+type
+  TAudioQueueNewInput = function(Format: PAppleStreamFormat; Callback: TAppleInputCallback; UserData, RunLoop, RunLoopMode: Pointer; Flags: Cardinal; out Queue: Pointer): Integer; cdecl;
 
-function AudioQueueSetProperty(Queue: Pointer; PropertyId: Cardinal; Value: Pointer; Size: Cardinal): Integer; cdecl; external AudioToolbox name _PU + 'AudioQueueSetProperty';
+  TAudioQueueSetProperty = function(Queue: Pointer; PropertyId: Cardinal; Value: Pointer; Size: Cardinal): Integer; cdecl;
 
-function SelectAppleQueueDevice(Queue: Pointer; const EndpointId: string): Integer;
+  TAudioObjectGetPropertyData = function(Device: AudioObjectID; Address: PAudioObjectPropertyAddress; QualifierSize: UInt32; Qualifier: Pointer; DataSize: PUInt32; Data: Pointer): Integer; cdecl;
+
+  TAudioObjectGetPropertyDataSize = function(Device: AudioObjectID; Address: PAudioObjectPropertyAddress; QualifierSize: UInt32; Qualifier: Pointer; DataSize: PUInt32): Integer; cdecl;
+{$ENDIF}
+
+var
+  AudioToolboxLock: TCriticalSection;
+  AudioToolboxModule: HMODULE;
+  NativeApi: TAppleAudioApi;
+  {$IF Defined(MACOS) and not Defined(IOS)}
+  AudioQueueNewInput: TAudioQueueNewInput;
+  AudioQueueSetProperty: TAudioQueueSetProperty;
+  {$ENDIF}
+  {$IFDEF IOS}
+  SessionModule: HMODULE;
+  {$ENDIF}
+
+function LoadAudioToolbox: Boolean;
+begin
+  AudioToolboxLock.Acquire;
+  try
+    if AudioToolboxModule = 0 then
+    begin
+      AudioToolboxModule := LoadLibrary(AudioToolbox);
+      if AudioToolboxModule = 0 then
+        Exit(False);
+      @NativeApi.NewOutput := GetProcAddress(AudioToolboxModule, 'AudioQueueNewOutput');
+      @NativeApi.AllocateBuffer := GetProcAddress(AudioToolboxModule, 'AudioQueueAllocateBuffer');
+      @NativeApi.EnqueueBuffer := GetProcAddress(AudioToolboxModule, 'AudioQueueEnqueueBuffer');
+      @NativeApi.Start := GetProcAddress(AudioToolboxModule, 'AudioQueueStart');
+      @NativeApi.Stop := GetProcAddress(AudioToolboxModule, 'AudioQueueStop');
+      @NativeApi.Dispose := GetProcAddress(AudioToolboxModule, 'AudioQueueDispose');
+      {$IF Defined(MACOS) and not Defined(IOS)}
+      @AudioQueueNewInput := GetProcAddress(AudioToolboxModule, 'AudioQueueNewInput');
+      @AudioQueueSetProperty := GetProcAddress(AudioToolboxModule, 'AudioQueueSetProperty');
+      {$ENDIF}
+    end;
+    {$IFDEF IOS}
+    if SessionModule = 0 then
+    begin
+      SessionModule := LoadLibrary(libAVFAudio);
+      if SessionModule = 0 then
+        SessionModule := LoadLibrary(AVFoundation);
+    end;
+    if (SessionModule = 0) or (objc_getClass('AVAudioSession') = nil) then
+      Exit(False);
+    {$ENDIF}
+    if not Assigned(NativeApi.ActivateSession) then
+      NativeApi.ActivateSession := ActivateAppleSession;
+    Result := NativeApi.Complete;
+  finally
+    AudioToolboxLock.Release;
+  end;
+end;
+
+{$IF Defined(MACOS) and not Defined(IOS)}
+class function TPCMAudioBackendApple.SelectQueueDevice(Queue: Pointer; const EndpointId: string): Integer;
 const
   kAudioQueueProperty_CurrentDevice = $61716364; // 'aqcd', a CFStringRef
 begin
@@ -166,100 +229,137 @@ begin
   end;
 end;
 
-function AppleDeviceString(Device: AudioDeviceID; PropertyId: Cardinal): string;
-begin
-  Result := '';
-  var Address: AudioObjectPropertyAddress;
-  Address.mSelector := PropertyId;
-  Address.mScope := kAudioObjectPropertyScopeGlobal;
-  Address.mElement := kAudioObjectPropertyElementMaster;
-  var Value: CFStringRef := nil;
-  var Size: UInt32 := SizeOf(Value);
-  if (AudioObjectGetPropertyData(Device, @Address, 0, nil, @Size, @Value) <> 0) or (Value = nil) then
-    Exit;
-  try
-    var Count := CFStringGetLength(Value);
-    SetLength(Result, Count);
-    if Count > 0 then
-      CFStringGetCharacters(Value, CFRangeMake(0, Count), Pointer(PChar(Result)));
-  finally
-    CFRelease(Value);
-  end;
-end;
-
 function ListAppleAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 begin
-  Result := nil;
-  var Address: AudioObjectPropertyAddress;
-  Address.mSelector := kAudioHardwarePropertyDevices;
-  Address.mScope := kAudioObjectPropertyScopeGlobal;
-  Address.mElement := kAudioObjectPropertyElementMaster;
-  var Size: UInt32 := 0;
-  if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, @Address, 0, nil, @Size) <> 0) or
-    (Size < SizeOf(AudioDeviceID)) then
-    Exit;
-  var Devices: TArray<AudioDeviceID>;
-  SetLength(Devices, Size div SizeOf(AudioDeviceID));
-  if AudioObjectGetPropertyData(kAudioObjectSystemObject, @Address, 0, nil, @Size, @Devices[0]) <> 0 then
-    Exit;
-  SetLength(Devices, Size div SizeOf(AudioDeviceID));
-  Address.mSelector := kAudioDevicePropertyStreams;
-  if Kind = TAudioDeviceKind.Capture then
-    Address.mScope := kAudioObjectPropertyScopeInput
-  else
-    Address.mScope := kAudioObjectPropertyScopeOutput;
-  for var Id in Devices do
+  Result := TPCMAudioBackendApple.ListDevices(Kind);
+end;
+
+class function TPCMAudioBackendApple.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+
+  function AppleDeviceString(GetProperty: TAudioObjectGetPropertyData; Device: AudioDeviceID; PropertyId: Cardinal): string;
   begin
-    var StreamBytes: UInt32 := 0;
-    if (AudioObjectGetPropertyDataSize(Id, @Address, 0, nil, @StreamBytes) <> 0) or (StreamBytes = 0) then
-      Continue;
-    var Device: TAudioDevice;
-    Device.EndpointId := AppleDeviceString(Id, kAudioDevicePropertyDeviceUID);
-    if Device.EndpointId = '' then
-      Continue;
-    Device.Name := AppleDeviceString(Id, kAudioObjectPropertyName);
-    if Device.Name = '' then
-      Device.Name := Device.EndpointId;
-    Result := Result + [Device];
+    Result := '';
+    var Address: AudioObjectPropertyAddress;
+    Address.mSelector := PropertyId;
+    Address.mScope := kAudioObjectPropertyScopeGlobal;
+    Address.mElement := kAudioObjectPropertyElementMaster;
+    var Value: CFStringRef := nil;
+    var Size: UInt32 := SizeOf(Value);
+    if (GetProperty(Device, @Address, 0, nil, @Size, @Value) <> 0) or (Value = nil) then
+      Exit;
+    try
+      var Count := CFStringGetLength(Value);
+      SetLength(Result, Count);
+      if Count > 0 then
+        CFStringGetCharacters(Value, CFRangeMake(0, Count), Pointer(PChar(Result)));
+    finally
+      CFRelease(Value);
+    end;
+  end;
+
+begin
+  Result := nil;
+  var Module := LoadLibrary(CoreAudio);
+  if Module = 0 then
+    Exit;
+  try
+    var GetProperty: TAudioObjectGetPropertyData;
+    var GetPropertySize: TAudioObjectGetPropertyDataSize;
+    @GetProperty := GetProcAddress(Module, 'AudioObjectGetPropertyData');
+    @GetPropertySize := GetProcAddress(Module, 'AudioObjectGetPropertyDataSize');
+    if not Assigned(GetProperty) or not Assigned(GetPropertySize) then
+      Exit;
+    var Address: AudioObjectPropertyAddress;
+    Address.mSelector := kAudioHardwarePropertyDevices;
+    Address.mScope := kAudioObjectPropertyScopeGlobal;
+    Address.mElement := kAudioObjectPropertyElementMaster;
+    var Size: UInt32 := 0;
+    if (GetPropertySize(kAudioObjectSystemObject, @Address, 0, nil, @Size) <> 0) or
+      (Size < SizeOf(AudioDeviceID)) then
+      Exit;
+    var Devices: TArray<AudioDeviceID>;
+    SetLength(Devices, Size div SizeOf(AudioDeviceID));
+    if GetProperty(kAudioObjectSystemObject, @Address, 0, nil, @Size, @Devices[0]) <> 0 then
+      Exit;
+    SetLength(Devices, Size div SizeOf(AudioDeviceID));
+    Address.mSelector := kAudioDevicePropertyStreams;
+    if Kind = TAudioDeviceKind.Capture then
+      Address.mScope := kAudioObjectPropertyScopeInput
+    else
+      Address.mScope := kAudioObjectPropertyScopeOutput;
+    for var Id in Devices do
+    begin
+      var StreamBytes: UInt32 := 0;
+      if (GetPropertySize(Id, @Address, 0, nil, @StreamBytes) <> 0) or (StreamBytes = 0) then
+        Continue;
+      var Device: TAudioDevice;
+      Device.EndpointId := AppleDeviceString(GetProperty, Id, kAudioDevicePropertyDeviceUID);
+      if Device.EndpointId = '' then
+        Continue;
+      Device.Name := AppleDeviceString(GetProperty, Id, kAudioObjectPropertyName);
+      if Device.Name = '' then
+        Device.Name := Device.EndpointId;
+      Result := Result + [Device];
+    end;
+  finally
+    FreeLibrary(Module);
   end;
 end;
 
 function OpenAppleInputQueue(const EndpointId: string; SampleRate, BufferFrames: Integer; Callback: TAppleInputCallback; UserData: Pointer): Pointer;
 begin
+  Result := TPCMAudioBackendApple.OpenInputQueue(EndpointId, SampleRate, BufferFrames, Callback, UserData);
+end;
+
+class function TPCMAudioBackendApple.OpenInputQueue(const EndpointId: string; SampleRate, BufferFrames: Integer; Callback: TAppleInputCallback; UserData: Pointer): Pointer;
+begin
   Result := nil;
+  if not LoadAudioToolbox or not Assigned(AudioQueueNewInput) or
+    ((EndpointId <> '') and not Assigned(AudioQueueSetProperty)) then
+    Exit;
   var Format := ApplePCMFormat(SampleRate, 1);
   var Queue: Pointer := nil;
   if AudioQueueNewInput(@Format, Callback, UserData, nil, nil, 0, Queue) <> 0 then
     Exit;
   try
-    if (EndpointId <> '') and (SelectAppleQueueDevice(Queue, EndpointId) <> 0) then
+    if (EndpointId <> '') and (SelectQueueDevice(Queue, EndpointId) <> 0) then
       Exit;
     for var Index := 1 to 4 do
     begin
       var Buffer: PAppleQueueBuffer;
-      if (AudioQueueAllocateBuffer(Queue, BufferFrames * SizeOf(SmallInt), Buffer) <> 0) or
-        (AudioQueueEnqueueBuffer(Queue, Buffer, 0, nil) <> 0) then
+      if (NativeApi.AllocateBuffer(Queue, BufferFrames * SizeOf(SmallInt), Buffer) <> 0) or
+        (NativeApi.EnqueueBuffer(Queue, Buffer, 0, nil) <> 0) then
         Exit;
     end;
-    if AudioQueueStart(Queue, nil) = 0 then
+    if NativeApi.Start(Queue, nil) = 0 then
     begin
       Result := Queue;
       Queue := nil;
     end;
   finally
-    CloseAppleInputQueue(Queue);
+    CloseInputQueue(Queue);
   end;
 end;
 
 procedure RecycleAppleInputBuffer(Queue: Pointer; Buffer: PAppleQueueBuffer);
 begin
-  AudioQueueEnqueueBuffer(Queue, Buffer, 0, nil);
+  TPCMAudioBackendApple.RecycleInputBuffer(Queue, Buffer);
+end;
+
+class procedure TPCMAudioBackendApple.RecycleInputBuffer(Queue: Pointer; Buffer: PAppleQueueBuffer);
+begin
+  NativeApi.EnqueueBuffer(Queue, Buffer, 0, nil);
 end;
 
 procedure CloseAppleInputQueue(Queue: Pointer);
 begin
+  TPCMAudioBackendApple.CloseInputQueue(Queue);
+end;
+
+class procedure TPCMAudioBackendApple.CloseInputQueue(Queue: Pointer);
+begin
   if Queue <> nil then
-    AudioQueueDispose(Queue, True);
+    NativeApi.Dispose(Queue, True);
 end;
 {$ENDIF}
 
@@ -287,22 +387,51 @@ begin
     Assigned(ActivateSession);
 end;
 
+class function TPCMAudioBackendApple.BackendKind: TPCMAudioBackendKind;
+begin
+  Result := TPCMAudioBackendKind.AudioQueue;
+end;
+
+class function TPCMAudioBackendApple.CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend;
+begin
+  Result := TPCMAudioBackendApple.Create(Format);
+end;
+
+class function TPCMAudioBackendApple.SupportsDeviceSelection: Boolean;
+begin
+  {$IF Defined(MACOS) and not Defined(IOS)}
+  Result := True;
+  {$ELSE}
+  Result := False;
+  {$ENDIF}
+end;
+
+{$IF not Defined(MACOS) or Defined(IOS)}
+class function TPCMAudioBackendApple.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+begin
+  Result := nil;
+end;
+{$ENDIF}
+
 constructor TPCMAudioBackendApple.Create(const AudioFormat: TPCMAudioFormat);
 begin
-  var Api := Default(TAppleAudioApi);
+  inherited Create;
+  AudioFormat.Validate;
+  FAudioFormat := AudioFormat;
   {$IF Defined(MACOS) or Defined(IOS)}
-  Api.NewOutput := AudioQueueNewOutput;
-  Api.AllocateBuffer := AudioQueueAllocateBuffer;
-  Api.EnqueueBuffer := AudioQueueEnqueueBuffer;
-  Api.Start := AudioQueueStart;
-  Api.Stop := AudioQueueStop;
-  Api.Dispose := AudioQueueDispose;
-  Api.ActivateSession := ActivateAppleSession;
-  {$ENDIF}
+  if not LoadAudioToolbox then
+  begin
+    FError := 'Cannot load the Apple audio framework or its required symbols';
+    Exit;
+  end;
+  FApi := NativeApi;
   {$IF Defined(MACOS) and not Defined(IOS)}
-  Create(AudioFormat, Api, SelectAppleQueueDevice);
+  if Assigned(AudioQueueSetProperty) then
+    FSelectDevice := SelectQueueDevice;
+  {$ENDIF}
+  OpenPreferredDevice;
   {$ELSE}
-  Create(AudioFormat, Api);
+  FError := 'Audio Queue is unavailable on this platform';
   {$ENDIF}
 end;
 
@@ -531,6 +660,20 @@ begin
   CheckDevice;
   Result := FError;
 end;
+
+{$IF Defined(MACOS) or Defined(IOS)}
+initialization
+  AudioToolboxLock := TCriticalSection.Create;
+
+finalization
+  {$IFDEF IOS}
+  if SessionModule <> 0 then
+    FreeLibrary(SessionModule);
+  {$ENDIF}
+  if AudioToolboxModule <> 0 then
+    FreeLibrary(AudioToolboxModule);
+  AudioToolboxLock.Free;
+{$ENDIF}
 
 end.
 

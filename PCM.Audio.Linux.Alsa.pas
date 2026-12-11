@@ -52,7 +52,7 @@ function LoadAlsa(out Api: TAlsaApi; out Module: HMODULE; out Error: string): Bo
 function ListAlsaAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 
 type
-  TPCMAudioBackendLinux = class(TInterfacedObject, IPCMAudioBackend)
+  TPCMAudioBackendLinux = class(TPCMAudioBackendBase, IPCMAudioBackend)
   private
     FApi: TAlsaApi;
     FModule: HMODULE;
@@ -68,6 +68,12 @@ type
     function Recover(Code: Integer): Boolean;
     function ReadQueue(out Queued, Delay: NativeInt): Boolean;
   public
+    class function BackendKind: TPCMAudioBackendKind; override;
+    class function CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend; override;
+    class function SupportsDeviceSelection: Boolean; override;
+    class function ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>; override;
+    class function AcceptsPlaybackEndpoint: Boolean; override;
+    class function MatchesEndpoint(const EndpointId: string): Boolean; override;
     constructor Create(const AudioFormat: TPCMAudioFormat; const DeviceName: UTF8String = 'default'); overload;
     // Native boundary injection for deterministic tests; caller owns Api's library.
     constructor Create(const AudioFormat: TPCMAudioFormat; const Api: TAlsaApi; const DeviceName: UTF8String = 'default'); overload;
@@ -136,6 +142,11 @@ begin
 end;
 
 function ListAlsaAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+begin
+  Result := TPCMAudioBackendLinux.ListDevices(Kind);
+end;
+
+class function TPCMAudioBackendLinux.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 var
   GetHints: function(Card: Integer; InterfaceName: PAnsiChar; out Hints: PPointer): Integer; cdecl;
   GetHint: function(Hint: Pointer; Key: PAnsiChar): PAnsiChar; cdecl;
@@ -210,6 +221,33 @@ begin
   finally
     FreeLibrary(Module);
   end;
+end;
+
+class function TPCMAudioBackendLinux.BackendKind: TPCMAudioBackendKind;
+begin
+  Result := TPCMAudioBackendKind.ALSA;
+end;
+
+class function TPCMAudioBackendLinux.CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend;
+begin
+  if MatchesEndpoint(EndpointId) then
+    Exit(TPCMAudioBackendLinux.Create(Format, UTF8String(EndpointId.Substring(Length(ALSA_ENDPOINT_PREFIX)))));
+  Result := TPCMAudioBackendLinux.Create(Format);
+end;
+
+class function TPCMAudioBackendLinux.SupportsDeviceSelection: Boolean;
+begin
+  Result := True;
+end;
+
+class function TPCMAudioBackendLinux.AcceptsPlaybackEndpoint: Boolean;
+begin
+  Result := True;
+end;
+
+class function TPCMAudioBackendLinux.MatchesEndpoint(const EndpointId: string): Boolean;
+begin
+  Result := EndpointId.StartsWith(ALSA_ENDPOINT_PREFIX);
 end;
 
 constructor TPCMAudioBackendLinux.Create(const AudioFormat: TPCMAudioFormat; const DeviceName: UTF8String);

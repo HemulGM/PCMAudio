@@ -8,7 +8,8 @@
 | --- | --- |
 | `PCM.Audio` | Public facade: `TPCMAudio`, queue format and status. |
 | `PCM.Audio.Backend` | The `IPCMAudioBackend` contract and common record types. |
-| `PCM.Audio.Factory` | Selects the backend for the target platform. |
+| `PCM.Audio.Factory` | Selects a backend from the platform list and handles fallback. |
+| `PCM.Audio.Platform` | Lists the native backend classes for the target. |
 | `PCM.Audio.Windows.MMSystem` | Windows WaveOut (`winmm`). |
 | `PCM.Audio.Windows.DirectSound` | Optional Windows DirectSound streaming buffer (`dsound`). |
 | `PCM.Audio.Android.AudioTrack` | Android `AudioTrack`. |
@@ -73,31 +74,51 @@ of received and dropped frames are not reset to zero. Errors in the native backe
 available through the `Error` property; the application must periodically read it and
 the queue status, rather than waiting for an exception for every device error.
 
-## Choosing a platform
+## Selecting and switching backends
 
-`PCM.Audio.Factory` selects the implementation at compile time:
-
-| Condition | Backend |
+| Platform | Native backends in `Auto` order |
 | --- | --- |
-| `MSWINDOWS` + `PCM_AUDIO_DIRECTSOUND` | `PCM.Audio.Windows.DirectSound` |
-| `MSWINDOWS` | `PCM.Audio.Windows.MMSystem` |
-| `ANDROID` | `PCM.Audio.Android.AudioTrack` |
-| `LINUX` (except Android) + `PCM_AUDIO_PULSEAUDIO` | `PCM.Audio.Linux.PulseAudio` |
-| `LINUX` (except Android), without `PCM_AUDIO_PULSEAUDIO` | `PCM.Audio.Linux.Alsa` |
-| `MACOS` or `IOS` | `PCM.Audio.Apple.AudioQueue` |
-| Other platform | `PCM.Audio.Null` with the message that there is no implementation |
+| Windows | `WaveOut`, `DirectSound` |
+| Linux | `ALSA`, `PulseAudio` |
+| Android | `AudioTrack` |
+| macOS and iOS | `AudioQueue` |
 
-The definition of `PCM_AUDIO_NULL` forcibly selects `PCM.Audio.Null` on any
-platform. This is convenient for headless builds and checking portable code without
-opening the audio device.
+`Auto` tries the native backends in order and selects the first that opens the
+requested PCM format. On Linux, a configured preferred endpoint is tried first
+when it matches the selection. If all attempts fail, or an explicitly requested backend
+cannot be opened, playback goes to `Null` until the next selection. `Null` can
+also be selected directly for silent output. Use `SupportedPCMAudioBackends`
+from `PCM.Audio.Factory` to enumerate the choices implemented on the platform.
 
-Define `PCM_AUDIO_DIRECTSOUND` or `PCM_AUDIO_PULSEAUDIO` in the application's
-compiler settings and rebuild all units to select an alternative. Defaults remain
-WaveOut and ALSA. The flags only affect their respective desktop platforms;
-`PCM_AUDIO_NULL` takes precedence over both. There is no silent fallback if an
-explicitly selected backend cannot open: inspect `Error` and `DeviceOpen`.
+```pascal
+uses PCM.Audio;
 
-Backends can also be selected per instance through the existing injection constructor:
+var Audio := TPCMAudio.Create(AudioFormat, TPCMAudioBackendKind.WaveOut);
+try
+  // On the thread that owns Audio:
+  var SwitchError: string;
+  if not Audio.SwitchBackend(TPCMAudioBackendKind.DirectSound, SwitchError) then
+    Writeln(SwitchError);
+finally
+  Audio.Free;
+end;
+```
+
+`BackendKind` gives the active backend. Inspect `SelectionError` after opening
+to diagnose a fallback, and `Error` for problems with an already open device.
+`SwitchBackend` returns false and supplies a diagnostic when it selects `Null`
+because the requested native output is unavailable. Replacing the backend
+discards queued PCM and starts with fresh backend counters, playback position
+and pause state. Rebase playback clocks and submit new PCM after switching.
+
+The native entry points for `winmm.dll`, `dsound.dll`, `libasound.so.2`,
+`libpulse.so.0` and Apple's audio frameworks are resolved on demand. A backend
+retains its library handles until its device and callbacks are shut down.
+Android resolves its `AudioTrack` classes through JNI.
+
+Use the injection constructor for custom device options or an implementation of
+`IPCMAudioBackend`. Its initial `BackendKind` is `Custom`; it can also switch to
+a built-in backend.
 
 ```pascal
 uses PCM.Audio, PCM.Audio.Windows.DirectSound;
@@ -121,6 +142,21 @@ data through the asynchronous API. Both support mono/stereo PCM16, bounded queue
 Opening PulseAudio and acknowledging pause/flush operations have a three-second
 deadline. `Submit` never waits for those acknowledgements or for playback/buffer
 space. Closing cancels operations, joins native/worker threads and never drains.
+
+## Enumerating devices
+
+WaveOut, DirectSound, ALSA, PulseAudio and macOS Audio Queue expose
+`ListDevices(Kind)`. DirectSound enumerates playback devices. `SupportsDeviceSelection`
+describes whether a backend offers device selection. `ListDevices` returns the
+current inventory and may be empty when the library, server or device is
+unavailable. `ListPlatformAudioDevices` combines these inventories.
+
+On Windows and Linux, `SetPreferredAudioEndpoint` changes the active playback
+device on the audio thread through `PCM.Audio.EndpointPlayback`. `Auto` can
+follow an endpoint to a different backend. An explicit backend stays selected
+and uses its default device if the requested endpoint belongs to another
+backend or is unavailable. Reopening discards queued PCM and preserves the
+cumulative queue counters.
 
 ## Android audio usage
 
@@ -150,7 +186,10 @@ The new implementation must implement the `IPCMAudioBackend` and honor the contr
 5. Stop native callbacks before releasing buffers.
 6. Report device failure via `Error` and `QueueState`.
 
-After adding the unit, it is connected to the conditional sections of the `PCM.Audio.Factory` and in `uses` the project for the corresponding platform.
+For a built-in backend, derive from `TPCMAudioBackendBase`, implement
+`BackendKind` and `CreatePlayback`, then add the class to
+`PCM.Audio.Platform` for the relevant target. Clients can inject their own
+`IPCMAudioBackend` directly through the constructor.
 
 ## Optional playback control
 

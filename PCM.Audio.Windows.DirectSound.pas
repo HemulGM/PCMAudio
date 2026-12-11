@@ -11,13 +11,14 @@ uses
   Winapi.DirectSound, PCM.Audio.Backend;
 
 type
-  TPCMAudioBackendDirectSound = class(TInterfacedObject, IPCMAudioBackend, IPCMAudioPlaybackControl)
+  TPCMAudioBackendDirectSound = class(TPCMAudioBackendBase, IPCMAudioBackend, IPCMAudioPlaybackControl)
   private
     type
       TBlock = record
         FirstByte, EndByte: UInt64;
       end;
   private
+    FModule: HMODULE;
     FDevice: IDirectSound;
     FBuffer: IDirectSoundBuffer;
     FGuard: TCriticalSection;
@@ -38,7 +39,14 @@ type
     function ResetBuffer: Boolean;
     procedure Service;
     procedure StartPlayback;
+    constructor CreateForEndpoint(const AudioFormat: TPCMAudioFormat; Window: HWND; const EndpointId: string);
   public
+    class function BackendKind: TPCMAudioBackendKind; override;
+    class function CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend; override;
+    class function SupportsDeviceSelection: Boolean; override;
+    class function AcceptsPlaybackEndpoint: Boolean; override;
+    class function MatchesEndpoint(const EndpointId: string): Boolean; override;
+    class function ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>; override;
     // Window may be zero for console/headless clients (uses the desktop HWND).
     constructor Create(const AudioFormat: TPCMAudioFormat; Window: HWND = 0);
     destructor Destroy; override;
@@ -54,10 +62,100 @@ implementation
 uses
   System.Math, Winapi.MMSystem;
 
+const
+  LOAD_LIBRARY_SEARCH_SYSTEM32 = $00000800;
+  DIRECTSOUND_ENDPOINT_PREFIX = 'dsound:';
+
+type
+  TDirectSoundCreate = function(DeviceGuid: PGUID; out Sound: IDirectSound; Outer: IUnknown): HRESULT; stdcall;
+
+  TDirectSoundEnumerate = function(Callback: TDSEnumCallbackW; Context: Pointer): HRESULT; stdcall;
+
+  PAudioDeviceArray = ^TAudioDeviceArray;
+
+  TAudioDeviceArray = TArray<TAudioDevice>;
+
+function AppendDirectSoundDevice(DeviceGuid: PGUID; Description, ModuleName: PWideChar; Context: Pointer): BOOL; stdcall;
+begin
+  Result := True;
+  if DeviceGuid = nil then
+    Exit; // DirectSound emits a separate alias for the system default.
+  var Device: TAudioDevice;
+  Device.EndpointId := DIRECTSOUND_ENDPOINT_PREFIX + GUIDToString(DeviceGuid^);
+  Device.Name := string(Description) + ' (DirectSound)';
+  var Devices := PAudioDeviceArray(Context);
+  Devices^ := Devices^ + [Device];
+end;
+
+class function TPCMAudioBackendDirectSound.BackendKind: TPCMAudioBackendKind;
+begin
+  Result := TPCMAudioBackendKind.DirectSound;
+end;
+
+class function TPCMAudioBackendDirectSound.CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend;
+begin
+  Result := TPCMAudioBackendDirectSound.CreateForEndpoint(Format, 0, EndpointId);
+end;
+
+class function TPCMAudioBackendDirectSound.SupportsDeviceSelection: Boolean;
+begin
+  Result := True;
+end;
+
+class function TPCMAudioBackendDirectSound.AcceptsPlaybackEndpoint: Boolean;
+begin
+  Result := True;
+end;
+
+class function TPCMAudioBackendDirectSound.MatchesEndpoint(const EndpointId: string): Boolean;
+begin
+  Result := EndpointId.StartsWith(DIRECTSOUND_ENDPOINT_PREFIX, True);
+end;
+
+class function TPCMAudioBackendDirectSound.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+begin
+  Result := nil;
+  if Kind <> TAudioDeviceKind.Playback then
+    Exit;
+  var Module := LoadLibraryEx(DirectSoundDll, 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if Module = 0 then
+    Exit;
+  try
+    var Enumerate: TDirectSoundEnumerate;
+    @Enumerate := Winapi.Windows.GetProcAddress(Module, 'DirectSoundEnumerateW');
+    if Assigned(Enumerate) and (Enumerate(AppendDirectSoundDevice, @Result) < 0) then
+      Result := nil;
+  finally
+    Winapi.Windows.FreeLibrary(Module);
+  end;
+end;
+
 constructor TPCMAudioBackendDirectSound.Create(const AudioFormat: TPCMAudioFormat; Window: HWND);
 begin
+  CreateForEndpoint(AudioFormat, Window, '');
+end;
+
+constructor TPCMAudioBackendDirectSound.CreateForEndpoint(const AudioFormat: TPCMAudioFormat; Window: HWND; const EndpointId: string);
+begin
   inherited Create;
+  var DeviceGuid: TGUID;
+  var Device: PGUID := nil;
   AudioFormat.Validate;
+  if EndpointId <> '' then
+  begin
+    try
+      if not MatchesEndpoint(EndpointId) then
+        raise EConvertError.Create('Missing DirectSound endpoint prefix');
+      DeviceGuid := StringToGUID(EndpointId.Substring(Length(DIRECTSOUND_ENDPOINT_PREFIX)));
+      Device := @DeviceGuid;
+    except
+      on E: EConvertError do
+      begin
+        FError := 'Invalid DirectSound endpoint: ' + EndpointId;
+        Exit;
+      end;
+    end;
+  end;
   FFormat := AudioFormat;
   FGuard := TCriticalSection.Create;
   FWake := TEvent.Create(nil, False, False, '');
@@ -73,7 +171,21 @@ begin
   end;
   FBufferBytes := Frames * FFrameBytes;
   SetLength(FBlocks, AudioFormat.BlockCount);
-  if not Check(DirectSoundCreate(nil, FDevice, nil), 'open device') then
+  FModule := LoadLibraryEx(DirectSoundDll, 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if FModule = 0 then
+  begin
+    FError := 'Cannot load ' + DirectSoundDll + ': ' + SysErrorMessage(GetLastError);
+    Exit;
+  end;
+
+  var CreateSound: TDirectSoundCreate;
+  @CreateSound := Winapi.Windows.GetProcAddress(FModule, 'DirectSoundCreate');
+  if not Assigned(CreateSound) then
+  begin
+    FError := 'Missing export in ' + DirectSoundDll + ': DirectSoundCreate';
+    Exit;
+  end;
+  if not Check(CreateSound(Device, FDevice, nil), 'open device') then
     Exit;
   if Window = 0 then
     Window := GetDesktopWindow;
@@ -140,6 +252,8 @@ begin
     FBuffer.Stop;
   FBuffer := nil;
   FDevice := nil;
+  if FModule <> 0 then
+    Winapi.Windows.FreeLibrary(FModule);
   FWake.Free;
   FGuard.Free;
   inherited;

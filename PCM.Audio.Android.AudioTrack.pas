@@ -20,7 +20,7 @@ type
     procedure Close;
   end;
 
-  TPCMAudioBackendAndroid = class(TInterfacedObject, IPCMAudioBackend, IPCMAudioPlaybackControl)
+  TPCMAudioBackendAndroid = class(TPCMAudioBackendBase, IPCMAudioBackend, IPCMAudioPlaybackControl)
   private
     FDevice: IPCMAudioTrackDevice;
     FDeviceOpen, FPlaying, FPaused: Boolean;
@@ -36,6 +36,8 @@ type
     function ReadQueue(out Pending: Integer; out Played: Cardinal): Boolean;
 
   public
+    class function BackendKind: TPCMAudioBackendKind; override;
+    class function CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend; override;
     constructor Create(const AudioFormat: TPCMAudioFormat); overload;
     constructor Create(const AudioFormat: TPCMAudioFormat; Usage: TPCMAudioUsage); overload;
     constructor Create(const AudioFormat: TPCMAudioFormat; const Device: IPCMAudioTrackDevice); overload;
@@ -204,6 +206,16 @@ begin
 end;
 
 {$ENDIF}
+class function TPCMAudioBackendAndroid.BackendKind: TPCMAudioBackendKind;
+begin
+  Result := TPCMAudioBackendKind.AudioTrack;
+end;
+
+class function TPCMAudioBackendAndroid.CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend;
+begin
+  Result := TPCMAudioBackendAndroid.Create(Format, Usage);
+end;
+
 constructor TPCMAudioBackendAndroid.Create(const AudioFormat: TPCMAudioFormat);
 begin
   Create(AudioFormat, TPCMAudioUsage.Game);

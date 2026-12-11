@@ -67,7 +67,7 @@ type
 function LoadPulseAudio(out Api: TPulseApi; out Module: HMODULE; out Error: string): Boolean;
 
 type
-  TPCMAudioBackendPulseAudio = class(TInterfacedObject, IPCMAudioBackend, IPCMAudioPlaybackControl)
+  TPCMAudioBackendPulseAudio = class(TPCMAudioBackendBase, IPCMAudioBackend, IPCMAudioPlaybackControl)
   private
     FApi: TPulseApi;
     FModule: HMODULE;
@@ -91,6 +91,13 @@ type
     class procedure FlushDone(Stream: Pointer; Success: Integer; UserData: Pointer); static; cdecl;
     class procedure CorkDone(Stream: Pointer; Success: Integer; UserData: Pointer); static; cdecl;
   public
+    class function BackendKind: TPCMAudioBackendKind; override;
+    class function CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend; override;
+    class function SupportsDeviceSelection: Boolean; override;
+    class function ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>; override;
+    class function OpenPlaybackDevice(const Format: TPCMAudioFormat; const DeviceName: string): IPCMAudioBackend; static;
+    class function AcceptsPlaybackEndpoint: Boolean; override;
+    class function MatchesEndpoint(const EndpointId: string): Boolean; override;
     constructor Create(const AudioFormat: TPCMAudioFormat; const DeviceName: UTF8String = ''); overload;
     // Caller retains ownership of an injected native library (for API tests).
     constructor Create(const AudioFormat: TPCMAudioFormat; const Api: TPulseApi; const DeviceName: UTF8String = ''); overload;
@@ -507,6 +514,11 @@ end;
 
 function ListPulseAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 begin
+  Result := TPCMAudioBackendPulseAudio.ListDevices(Kind);
+end;
+
+class function TPCMAudioBackendPulseAudio.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+begin
   Result := nil;
   try
     var Connection := TPulseAudioStream.Create;
@@ -522,6 +534,11 @@ begin
 end;
 
 function OpenPulseAudioPlayback(const Format: TPCMAudioFormat; const DeviceName: string): IPCMAudioBackend;
+begin
+  Result := TPCMAudioBackendPulseAudio.OpenPlaybackDevice(Format, DeviceName);
+end;
+
+class function TPCMAudioBackendPulseAudio.OpenPlaybackDevice(const Format: TPCMAudioFormat; const DeviceName: string): IPCMAudioBackend;
 begin
   Result := TPCMAudioBackendPulseAudio.Create(Format, UTF8String(DeviceName));
   if not Result.QueueState.DeviceOpen then
@@ -588,6 +605,33 @@ begin
     end;
   end;
   Result := Module <> 0;
+end;
+
+class function TPCMAudioBackendPulseAudio.BackendKind: TPCMAudioBackendKind;
+begin
+  Result := TPCMAudioBackendKind.PulseAudio;
+end;
+
+class function TPCMAudioBackendPulseAudio.CreatePlayback(const Format: TPCMAudioFormat; Usage: TPCMAudioUsage; const EndpointId: string): IPCMAudioBackend;
+begin
+  if MatchesEndpoint(EndpointId) then
+    Exit(TPCMAudioBackendPulseAudio.Create(Format, UTF8String(EndpointId.Substring(Length(PULSE_ENDPOINT_PREFIX)))));
+  Result := TPCMAudioBackendPulseAudio.Create(Format);
+end;
+
+class function TPCMAudioBackendPulseAudio.SupportsDeviceSelection: Boolean;
+begin
+  Result := True;
+end;
+
+class function TPCMAudioBackendPulseAudio.AcceptsPlaybackEndpoint: Boolean;
+begin
+  Result := True;
+end;
+
+class function TPCMAudioBackendPulseAudio.MatchesEndpoint(const EndpointId: string): Boolean;
+begin
+  Result := EndpointId.StartsWith(PULSE_ENDPOINT_PREFIX);
 end;
 
 constructor TPCMAudioBackendPulseAudio.Create(const AudioFormat: TPCMAudioFormat; const DeviceName: UTF8String);
