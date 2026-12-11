@@ -20,10 +20,10 @@ type
     procedure Close;
   end;
 
-  TPCMAudioBackendAndroid = class(TInterfacedObject, IPCMAudioBackend)
+  TPCMAudioBackendAndroid = class(TInterfacedObject, IPCMAudioBackend, IPCMAudioPlaybackControl)
   private
     FDevice: IPCMAudioTrackDevice;
-    FDeviceOpen, FPlaying: Boolean;
+    FDeviceOpen, FPlaying, FPaused: Boolean;
     FCapacity: Integer;
     FWrittenPosition, FClears: Cardinal;
     FSubmitted, FDropped: UInt64;
@@ -31,6 +31,7 @@ type
     FAudioFormat: TPCMAudioFormat;
     function OpenDevice: Boolean;
     procedure CloseDevice;
+    procedure StartDevice;
     procedure Fail(const MessageText: string);
     function ReadQueue(out Pending: Integer; out Played: Cardinal): Boolean;
 
@@ -44,6 +45,7 @@ type
     procedure Submit(const Samples: array of SmallInt; Count: Integer);
     function QueueState: TPCMAudioQueueState;
     function GetError: string;
+    function SetPaused(Value: Boolean): Boolean;
   end;
 
 implementation
@@ -127,16 +129,19 @@ begin
   if (FTrack = nil) or (FTrack.getState <> TJAudioTrack.JavaClass.STATE_INITIALIZED) then
     raise Exception.Create('AudioTrack initialization failed');
 
+  // Capacity is queue headroom, not a requirement to prime the whole queue.
+  // The engine intentionally buffers less than this capacity. AudioTrack's
+  // default start threshold equals capacity and would otherwise stall forever.
+  if TJBuild_VERSION.JavaClass.SDK_INT >= 31 then
+  begin
+    var StartThreshold := FTrack.setStartThresholdInFrames(1);
+    if StartThreshold <> 1 then
+      raise Exception.CreateFmt('AudioTrack cannot configure immediate start (%d)', [StartThreshold]);
+  end;
+
   FSamples := TJavaArray<SmallInt>.Create(FAudioFormat.BlockFrames * FAudioFormat.Channels);
 
   Result := FTrack.getBufferSizeInFrames;
-  // Android defaults the streaming start threshold to the entire capacity.
-  // A bounded producer may deliberately queue much less (e.g. 350 ms into a
-  // one-second device buffer), so waiting for that threshold deadlocks both
-  // clocks. Software already prepares its preroll before submitting PCM.
-  // One frame also permits clips shorter than a complete PCM block to start.
-  if TJBuild_VERSION.JavaClass.SDK_INT >= 31 then
-    FTrack.setStartThresholdInFrames(1);
 end;
 
 function TAndroidTrackDevice.Write(const Samples: array of SmallInt; Count: Integer): Integer;
@@ -296,6 +301,47 @@ begin
   end;
 end;
 
+procedure TPCMAudioBackendAndroid.StartDevice;
+begin
+  if not FDeviceOpen or FPlaying or FPaused then
+    Exit;
+  try
+    FDevice.Play;
+    FPlaying := True;
+  except
+    on E: Exception do
+      Fail(E.Message);
+  end;
+end;
+
+function TPCMAudioBackendAndroid.SetPaused(Value: Boolean): Boolean;
+begin
+  if not FDeviceOpen then
+    Exit(False);
+  if FPaused = Value then
+    Exit(True);
+  FPaused := Value;
+  if FPaused then
+  begin
+    if FPlaying then
+    try
+      FDevice.Pause;
+      FPlaying := False;
+    except
+      on E: Exception do
+        Fail(E.Message);
+    end;
+  end
+  else
+  begin
+    var Pending: Integer;
+    var Played: Cardinal;
+    if ReadQueue(Pending, Played) and (Pending > 0) then
+      StartDevice;
+  end;
+  Result := FDeviceOpen;
+end;
+
 procedure TPCMAudioBackendAndroid.Clear;
 begin
   if not FDeviceOpen then
@@ -374,14 +420,8 @@ begin
 
   FWrittenPosition := (UInt64(FWrittenPosition) + Cardinal(Written)) and $FFFFFFFF;
 
-  if FDeviceOpen and not FPlaying and (Written > 0) then
-  try
-    FDevice.Play;
-    FPlaying := True;
-  except
-    on E: Exception do
-      Fail(E.Message);
-  end;
+  if Written > 0 then
+    StartDevice;
 end;
 
 function TPCMAudioBackendAndroid.QueueState: TPCMAudioQueueState;

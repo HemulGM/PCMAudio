@@ -11,6 +11,7 @@ uses
 
 const
   PULSE_LIBRARY = 'libpulse.so.0';
+  PULSE_ENDPOINT_PREFIX = 'pulse:';
 
 type
   // C ABI: enum/int and uint32_t are 32 bits; size_t is NativeUInt.
@@ -101,12 +102,74 @@ type
     function GetError: string;
   end;
 
+type
+  // Enumeration and capture use a caller-driven main loop.
+  TPulseGetState = function(Handle: Pointer): Integer; cdecl;
+
+  TPulseListCallback = procedure(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
+
+  TPulseStreamApi = record
+    LoopNew: function: Pointer; cdecl;
+    LoopFree: procedure(Loop: Pointer); cdecl;
+    LoopApi: function(Loop: Pointer): Pointer; cdecl;
+    Iterate: function(Loop: Pointer; Block: Integer; Status: PInteger): Integer; cdecl;
+    ContextNew: function(Api: Pointer; Name: PAnsiChar): Pointer; cdecl;
+    ContextDisconnect: procedure(Context: Pointer); cdecl;
+    ContextUnref: procedure(Context: Pointer); cdecl;
+    ContextConnect: function(Context: Pointer; Server: PAnsiChar; Flags: Cardinal; Spawn: Pointer): Integer; cdecl;
+    ContextState, StreamState, OperationState: TPulseGetState;
+    ListSinks, ListSources: function(Context: Pointer; Callback: TPulseListCallback; UserData: Pointer): Pointer; cdecl;
+    OperationUnref: procedure(Operation: Pointer); cdecl;
+    OperationCancel: procedure(Operation: Pointer); cdecl;
+    StreamNew: function(Context: Pointer; Name: PAnsiChar; Spec: PPulseSampleSpec; Map: Pointer): Pointer; cdecl;
+    StreamDisconnect: function(Stream: Pointer): Integer; cdecl;
+    StreamUnref: procedure(Stream: Pointer); cdecl;
+    ConnectPlayback: function(Stream: Pointer; Name: PAnsiChar; Attr: PPulseBufferAttr; Flags: Cardinal; Volume, SyncStream: Pointer): Integer; cdecl;
+    ConnectCapture: function(Stream: Pointer; Name: PAnsiChar; Attr: PPulseBufferAttr; Flags: Cardinal): Integer; cdecl;
+    GetBufferAttr: function(Stream: Pointer): PPulseBufferAttr; cdecl;
+    WritableSize: function(Stream: Pointer): NativeUInt; cdecl; Write: function(Stream, Buffer: Pointer; Size: NativeUInt; FreeCallback: Pointer; Offset: Int64; Seek: Integer): Integer; cdecl;
+    Peek: function(Stream: Pointer; out Data: PByte; out Size: NativeUInt): Integer; cdecl;
+    Drop: function(Stream: Pointer): Integer; cdecl;
+    Flush: function(Stream, Callback, UserData: Pointer): Pointer; cdecl;
+  end;
+
+  TPulseAudioStream = class
+  private
+    FApi: TPulseStreamApi;
+    FModule: HMODULE;
+    FLoop, FContext, FStream, FFlush: Pointer;
+    FReadData: PByte;
+    FReadBytes: NativeUInt;
+    FTargetBytes: Cardinal;
+    procedure LoadApi;
+    function Pump: Boolean;
+    function WaitForState(Handle: Pointer; GetState: TPulseGetState; ReadyState, FailedState: Integer): Boolean;
+    function ReadyForTransfer: Boolean;
+    procedure ConnectStream(Kind: TAudioDeviceKind; const Format: TPCMAudioFormat; const DeviceName: string);
+    function QueryDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    class function Open(Kind: TAudioDeviceKind; const Format: TPCMAudioFormat; const DeviceName: string): TPulseAudioStream; static;
+    function IsOpen: Boolean;
+    procedure Clear;
+    function BytesAvailableToWrite: NativeUInt;
+    function Write(const Samples: array of SmallInt; ByteCount: NativeUInt): Boolean;
+    function Read(var Samples: array of SmallInt): Integer;
+    property TargetBytes: Cardinal read FTargetBytes;
+  end;
+
+function ListPulseAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+
+function OpenPulseAudioPlayback(const Format: TPCMAudioFormat; const DeviceName: string): IPCMAudioBackend;
+
 implementation
 
 uses
   System.Classes, System.Diagnostics, System.Math;
 
 const
+  PA_CONTEXT_NOAUTOSPAWN = 1;
   PA_CONTEXT_READY = 4;
   PA_CONTEXT_FAILED = 5;
   PA_STREAM_READY = 2;
@@ -117,6 +180,353 @@ const
   PA_STREAM_AUTO_TIMING_UPDATE = $0008;
   PA_STREAM_ADJUST_LATENCY = $2000;
   PA_OPERATION_RUNNING = 0;
+  PA_OPERATION_DONE = 1;
+  PA_OPERATION_CANCELLED = 2;
+  PA_SEEK_RELATIVE = 0;
+  PA_INVALID_INDEX = High(Cardinal);
+  OPEN_TIMEOUT_MS = 500;
+
+type
+  EPulseAudio = class(Exception);
+
+  PPulseDeviceInfo = ^TPulseDeviceInfo;
+
+  TPulseDeviceInfo = record
+    Name: PAnsiChar;
+    Index: Cardinal;
+    Description: PAnsiChar;
+  end;
+
+  PPulseSourceInfo = ^TPulseSourceInfo;
+
+  TPulseSourceInfo = record
+    Device: TPulseDeviceInfo;
+    SampleSpec: TPulseSampleSpec;
+    ChannelMap: record
+      Channels: Byte;
+      Positions: array[0..31] of Integer;
+    end;
+    OwnerModule: Cardinal;
+    Volume: record
+      Channels: Byte;
+      Values: array[0..31] of Cardinal;
+    end;
+    Mute: Integer;
+    MonitorOfSink: Cardinal;
+  end;
+
+  PPulseDeviceList = ^TPulseDeviceList;
+
+  TPulseDeviceList = record
+    Devices: TArray<TAudioDevice>;
+    Complete: Boolean;
+  end;
+
+procedure CollectSink(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
+begin
+  var List := PPulseDeviceList(UserData);
+  if EndOfList <> 0 then
+  begin
+    List.Complete := EndOfList > 0;
+    Exit;
+  end;
+  var Sink := PPulseDeviceInfo(Info);
+  if (Sink = nil) or (Sink.Name = nil) then
+    Exit;
+  var Device: TAudioDevice;
+  Device.EndpointId := PULSE_ENDPOINT_PREFIX + string(UTF8String(Sink.Name));
+  Device.Name := string(UTF8String(Sink.Description));
+  if Device.Name = '' then
+    Device.Name := string(UTF8String(Sink.Name));
+  Device.Name := Device.Name + ' (PulseAudio)';
+  List.Devices := List.Devices + [Device];
+end;
+
+procedure CollectSource(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
+begin
+  if (EndOfList = 0) and ((Info = nil) or (PPulseSourceInfo(Info).MonitorOfSink <> PA_INVALID_INDEX)) then
+    Exit;
+  CollectSink(Context, Info, EndOfList, UserData);
+end;
+
+procedure TPulseAudioStream.LoadApi;
+
+  function Symbol(const Name: string): Pointer;
+  begin
+    Result := GetProcAddress(FModule, PChar(Name));
+    if Result = nil then
+      raise EPulseAudio.Create('Missing PulseAudio function ' + Name);
+  end;
+
+begin
+  FModule := LoadLibrary(PULSE_LIBRARY);
+  if FModule = 0 then
+    raise EPulseAudio.Create('PulseAudio library unavailable');
+  @FApi.LoopNew := Symbol('pa_mainloop_new');
+  @FApi.LoopFree := Symbol('pa_mainloop_free');
+  @FApi.LoopApi := Symbol('pa_mainloop_get_api');
+  @FApi.Iterate := Symbol('pa_mainloop_iterate');
+  @FApi.ContextNew := Symbol('pa_context_new');
+  @FApi.ContextDisconnect := Symbol('pa_context_disconnect');
+  @FApi.ContextUnref := Symbol('pa_context_unref');
+  @FApi.ContextConnect := Symbol('pa_context_connect');
+  @FApi.ContextState := Symbol('pa_context_get_state');
+  @FApi.StreamState := Symbol('pa_stream_get_state');
+  @FApi.OperationState := Symbol('pa_operation_get_state');
+  @FApi.OperationUnref := Symbol('pa_operation_unref');
+  @FApi.OperationCancel := Symbol('pa_operation_cancel');
+  @FApi.ListSinks := Symbol('pa_context_get_sink_info_list');
+  @FApi.ListSources := Symbol('pa_context_get_source_info_list');
+  @FApi.StreamNew := Symbol('pa_stream_new');
+  @FApi.StreamDisconnect := Symbol('pa_stream_disconnect');
+  @FApi.StreamUnref := Symbol('pa_stream_unref');
+  @FApi.ConnectPlayback := Symbol('pa_stream_connect_playback');
+  @FApi.ConnectCapture := Symbol('pa_stream_connect_record');
+  @FApi.GetBufferAttr := Symbol('pa_stream_get_buffer_attr');
+  @FApi.WritableSize := Symbol('pa_stream_writable_size');
+  @FApi.Write := Symbol('pa_stream_write');
+  @FApi.Peek := Symbol('pa_stream_peek');
+  @FApi.Drop := Symbol('pa_stream_drop');
+  @FApi.Flush := Symbol('pa_stream_flush');
+end;
+
+constructor TPulseAudioStream.Create;
+begin
+  inherited;
+  LoadApi;
+  FLoop := FApi.LoopNew();
+  if FLoop = nil then
+    raise EPulseAudio.Create('Cannot create PulseAudio event loop');
+  FContext := FApi.ContextNew(FApi.LoopApi(FLoop), 'RetroMul');
+  if (FContext = nil) or (FApi.ContextConnect(FContext, nil, PA_CONTEXT_NOAUTOSPAWN, nil) < 0) or
+    not WaitForState(FContext, FApi.ContextState, PA_CONTEXT_READY, PA_CONTEXT_FAILED) then
+    raise EPulseAudio.Create('PulseAudio server unavailable');
+end;
+
+destructor TPulseAudioStream.Destroy;
+begin
+  if FFlush <> nil then
+  begin
+    FApi.OperationCancel(FFlush);
+    FApi.OperationUnref(FFlush);
+  end;
+  if FStream <> nil then
+  begin
+    FApi.StreamDisconnect(FStream);
+    FApi.StreamUnref(FStream);
+  end;
+  if FContext <> nil then
+  begin
+    FApi.ContextDisconnect(FContext);
+    FApi.ContextUnref(FContext);
+  end;
+  if FLoop <> nil then
+    FApi.LoopFree(FLoop);
+  if FModule <> 0 then
+    FreeLibrary(FModule);
+  inherited;
+end;
+
+function TPulseAudioStream.Pump: Boolean;
+begin
+  // Drain ready notifications without waiting or monopolizing a game frame.
+  for var Iteration := 1 to 4 do
+  begin
+    var Dispatched := FApi.Iterate(FLoop, 0, nil);
+    if Dispatched <= 0 then
+      Exit(Dispatched = 0);
+  end;
+  Result := True;
+end;
+
+function TPulseAudioStream.WaitForState(Handle: Pointer; GetState: TPulseGetState; ReadyState, FailedState: Integer): Boolean;
+begin
+  var Deadline := TThread.GetTickCount64 + OPEN_TIMEOUT_MS;
+  repeat
+    if not Pump then
+      Exit(False);
+    var State := GetState(Handle);
+    if State = ReadyState then
+      Exit(True);
+    if State >= FailedState then
+      Exit(False);
+    TThread.Sleep(1);
+  until TThread.GetTickCount64 >= Deadline;
+  Result := False;
+end;
+
+function TPulseAudioStream.QueryDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+begin
+  Result := nil;
+  var List := Default(TPulseDeviceList);
+  var Operation: Pointer;
+  if Kind = TAudioDeviceKind.Capture then
+    Operation := FApi.ListSources(FContext, CollectSource, @List)
+  else
+    Operation := FApi.ListSinks(FContext, CollectSink, @List);
+  if Operation = nil then
+    Exit;
+  try
+    if WaitForState(Operation, FApi.OperationState, PA_OPERATION_DONE, PA_OPERATION_CANCELLED) and List.Complete then
+      Result := List.Devices
+    else
+      FApi.OperationCancel(Operation);
+  finally
+    FApi.OperationUnref(Operation);
+  end;
+end;
+
+procedure TPulseAudioStream.ConnectStream(Kind: TAudioDeviceKind; const Format: TPCMAudioFormat; const DeviceName: string);
+begin
+  var Spec := Default(TPulseSampleSpec);
+  Spec.Format := PA_SAMPLE_S16LE;
+  Spec.Rate := Format.SampleRate;
+  Spec.Channels := Format.Channels;
+  FStream := FApi.StreamNew(FContext, 'RetroMul', @Spec, nil);
+  if FStream = nil then
+    raise EPulseAudio.Create('Cannot create PulseAudio stream');
+  var Attr: TPulseBufferAttr;
+  var BlockBytes := Cardinal(Format.BlockFrames * Format.Channels * SizeOf(SmallInt));
+  Attr.MaxLength := BlockBytes * Cardinal(Format.BlockCount);
+  Attr.TargetLength := Attr.MaxLength;
+  Attr.Prebuffer := Min(Attr.TargetLength, 2 * BlockBytes);
+  Attr.MinRequest := BlockBytes;
+  Attr.FragmentSize := BlockBytes;
+  var Name := UTF8String(DeviceName);
+  var NativeName: PAnsiChar := nil;
+  if Name <> '' then
+    NativeName := PAnsiChar(Name);
+  var Status: Integer;
+  if Kind = TAudioDeviceKind.Capture then
+    Status := FApi.ConnectCapture(FStream, NativeName, @Attr, PA_STREAM_ADJUST_LATENCY)
+  else
+    Status := FApi.ConnectPlayback(FStream, NativeName, @Attr, PA_STREAM_ADJUST_LATENCY, nil, nil);
+  if (Status < 0) or not WaitForState(FStream, FApi.StreamState, PA_STREAM_READY, PA_STREAM_FAILED) then
+    raise EPulseAudio.Create('Cannot open PulseAudio device ' + DeviceName);
+  var Actual := FApi.GetBufferAttr(FStream);
+  FTargetBytes := Attr.TargetLength;
+  if (Actual <> nil) and (Kind = TAudioDeviceKind.Playback) then
+    FTargetBytes := Actual.TargetLength;
+end;
+
+class function TPulseAudioStream.Open(Kind: TAudioDeviceKind; const Format: TPCMAudioFormat; const DeviceName: string): TPulseAudioStream;
+begin
+  Format.Validate;
+  Result := nil;
+  try
+    Result := TPulseAudioStream.Create;
+    Result.ConnectStream(Kind, Format, DeviceName);
+  except
+    on E: EPulseAudio do
+      FreeAndNil(Result);
+  end;
+end;
+
+function TPulseAudioStream.IsOpen: Boolean;
+begin
+  Result := (FStream <> nil) and Pump and (FApi.StreamState(FStream) = PA_STREAM_READY);
+end;
+
+function TPulseAudioStream.ReadyForTransfer: Boolean;
+begin
+  Result := IsOpen;
+  if not Result or (FFlush = nil) then
+    Exit;
+  var State := FApi.OperationState(FFlush);
+  Result := State = PA_OPERATION_DONE;
+  if State <> 0 then
+  begin
+    FApi.OperationUnref(FFlush);
+    FFlush := nil;
+  end;
+end;
+
+procedure TPulseAudioStream.Clear;
+begin
+  if not IsOpen then
+    Exit;
+  if FReadBytes <> 0 then
+  begin
+    FApi.Drop(FStream);
+    FReadBytes := 0;
+    FReadData := nil;
+  end;
+  if FFlush <> nil then
+    FApi.OperationUnref(FFlush);
+  FFlush := FApi.Flush(FStream, nil, nil);
+end;
+
+function TPulseAudioStream.BytesAvailableToWrite: NativeUInt;
+begin
+  Result := 0;
+  if ReadyForTransfer then
+  begin
+    Result := FApi.WritableSize(FStream);
+    if Result = High(NativeUInt) then
+      Result := 0;
+  end;
+end;
+
+function TPulseAudioStream.Write(const Samples: array of SmallInt; ByteCount: NativeUInt): Boolean;
+begin
+  Result := FApi.Write(FStream, @Samples[0], ByteCount, nil, 0, PA_SEEK_RELATIVE) = 0;
+end;
+
+function TPulseAudioStream.Read(var Samples: array of SmallInt): Integer;
+begin
+  Result := 0;
+  if Length(Samples) = 0 then
+    Exit;
+  if ReadyForTransfer then
+    while Result < Length(Samples) do
+    begin
+      if FReadBytes = 0 then
+        if (FApi.Peek(FStream, FReadData, FReadBytes) < 0) or (FReadBytes = 0) then
+          Break;
+      var Count := Min(NativeUInt(Length(Samples) - Result), FReadBytes div SizeOf(SmallInt));
+      var Bytes := Count * SizeOf(SmallInt);
+      if FReadData = nil then
+        FillChar(Samples[Result], Bytes, 0)
+      else
+      begin
+        Move(FReadData^, Samples[Result], Bytes);
+        Inc(FReadData, Bytes);
+      end;
+      Inc(Result, Count);
+      Dec(FReadBytes, Bytes);
+      if FReadBytes < SizeOf(SmallInt) then
+      begin
+        FApi.Drop(FStream);
+        FReadBytes := 0;
+        FReadData := nil;
+      end;
+    end;
+  if Result < Length(Samples) then
+    FillChar(Samples[Result], (Length(Samples) - Result) * SizeOf(SmallInt), 0);
+end;
+
+function ListPulseAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+begin
+  Result := nil;
+  try
+    var Connection := TPulseAudioStream.Create;
+    try
+      Result := Connection.QueryDevices(Kind);
+    finally
+      Connection.Free;
+    end;
+  except
+    on E: EPulseAudio do
+      Exit;
+  end;
+end;
+
+function OpenPulseAudioPlayback(const Format: TPCMAudioFormat; const DeviceName: string): IPCMAudioBackend;
+begin
+  Result := TPCMAudioBackendPulseAudio.Create(Format, UTF8String(DeviceName));
+  if not Result.QueueState.DeviceOpen then
+    Result := nil;
+end;
 
 function TPulseApi.Complete: Boolean;
 begin
@@ -126,10 +536,10 @@ begin
     Assigned(ContextConnect) and Assigned(ContextDisconnect) and Assigned(ContextUnref) and
     Assigned(ContextState) and Assigned(ContextError) and Assigned(StrError) and
     Assigned(StreamNew) and Assigned(StreamConnect) and Assigned(StreamDisconnect) and
-    Assigned(StreamUnref) and Assigned(StreamState) and Assigned(StreamBufferAttr) and
-    Assigned(StreamWritableSize) and Assigned(StreamWrite) and Assigned(StreamLatency) and
-    Assigned(StreamFlush) and Assigned(StreamCork) and Assigned(OperationState) and
-    Assigned(OperationCancel) and Assigned(OperationUnref);
+    Assigned(StreamUnref) and Assigned(StreamState) and Assigned(StreamBufferAttr) and Assigned(StreamWritableSize) and
+    Assigned(StreamWrite) and Assigned(StreamLatency) and Assigned(StreamFlush) and
+    Assigned(StreamCork) and Assigned(OperationState) and Assigned(OperationCancel) and
+    Assigned(OperationUnref);
 end;
 
 function LoadPulseAudio(out Api: TPulseApi; out Module: HMODULE; out Error: string): Boolean;
@@ -210,16 +620,13 @@ begin
     FError := 'PulseAudio cannot allocate main loop';
     Exit;
   end;
-
   FStarted := FApi.MainloopStart(FLoop) >= 0;
   if not FStarted then
   begin
     FError := 'PulseAudio cannot start main loop';
     Exit;
   end;
-
   var Deadline := TStopwatch.StartNew;
-
   // Only opening waits for the server, with a bounded deadline. Submit never
   // waits for connection, buffer space, a flush, or a playback clock.
   repeat
@@ -239,13 +646,11 @@ begin
           Exit;
         end;
       end;
-
       if FApi.ContextState(FContext) >= PA_CONTEXT_FAILED then
       begin
         FailLocked('connect server');
         Exit;
       end;
-
       if (FApi.ContextState(FContext) = PA_CONTEXT_READY) and (FStream = nil) then
       begin
         var Spec := Default(TPulseSampleSpec);
@@ -258,11 +663,9 @@ begin
           FailLocked('create stream');
           Exit;
         end;
-
         var Attr: TPulseBufferAttr;
         Attr.MaxLength := FFormat.BlockFrames * FFormat.BlockCount * FFormat.Channels * SizeOf(SmallInt);
         Attr.TargetLength := Attr.MaxLength;
-
         // A zero prebuffer keeps the clock running through underruns. Start
         // corked until the first Submit; restart an empty queue at the read
         // index so PCM never lands behind that continuously advancing clock.
@@ -280,7 +683,6 @@ begin
           Exit;
         end;
       end;
-
       if FStream <> nil then
       begin
         if FApi.StreamState(FStream) = PA_STREAM_READY then
@@ -292,14 +694,12 @@ begin
             FCapacityBytes := ActualAttr.MaxLength;
           Exit;
         end;
-
         if FApi.StreamState(FStream) >= PA_STREAM_FAILED then
         begin
           FailLocked('open playback');
           Exit;
         end;
       end;
-
       if Deadline.ElapsedMilliseconds >= 3000 then
       begin
         FError := 'PulseAudio connection timed out';
@@ -317,7 +717,6 @@ procedure TPCMAudioBackendPulseAudio.CancelOperation(var Operation: Pointer);
 begin
   if Operation = nil then
     Exit;
-
   FApi.OperationCancel(Operation);
   FApi.OperationUnref(Operation);
   Operation := nil;
@@ -355,7 +754,6 @@ begin
       if FStarted then
         FApi.MainloopUnlock(FLoop);
     end;
-
     // Must stop WITHOUT the lock; stop joins the native callback thread.
     if FStarted then
       FApi.MainloopStop(FLoop);
@@ -389,13 +787,12 @@ begin
   Result := False;
   if FStream = nil then
     Exit;
-
-  if (FApi.ContextState(FContext) <> PA_CONTEXT_READY) or (FApi.StreamState(FStream) <> PA_STREAM_READY) then
+  if (FApi.ContextState(FContext) <> PA_CONTEXT_READY) or
+    (FApi.StreamState(FStream) <> PA_STREAM_READY) then
   begin
     FailLocked('stream disconnected');
     Exit;
   end;
-
   if (FCork <> nil) and (FApi.OperationState(FCork) <> PA_OPERATION_RUNNING) then
   begin
     FApi.OperationUnref(FCork);
@@ -406,12 +803,10 @@ begin
       Exit;
     end;
   end;
-
   if FFlush <> nil then
   begin
     if FApi.OperationState(FFlush) = PA_OPERATION_RUNNING then
       Exit;
-
     FApi.OperationUnref(FFlush);
     FFlush := nil;
     if not FFlushSuccess then
@@ -419,7 +814,6 @@ begin
       FailLocked('flush');
       Exit;
     end;
-
     FEpochSubmitted := 0;
     FPlayed := 0;
     FHead := 0;
@@ -432,20 +826,17 @@ function TPCMAudioBackendPulseAudio.ReadPositionLocked: Boolean;
 begin
   if FNativePaused then
     Exit(True);
-
   var Latency: UInt64;
   var Negative: Integer;
   Result := FApi.StreamLatency(FStream, Latency, Negative) >= 0;
   if not Result then
     Exit; // Timing is not available immediately after opening.
-
   var Pending: UInt64 := 0;
   if Negative = 0 then
   begin
     // Avoid multiplication overflow for an invalid/unbounded server latency.
     if Latency > UInt64(MaxInt) * 1000000 div Cardinal(FFormat.SampleRate) then
       Exit(False);
-
     Pending := (Latency * Cardinal(FFormat.SampleRate) + 999999) div 1000000;
   end;
   if Pending <= FEpochSubmitted then
@@ -466,10 +857,8 @@ begin
       UpdateLocked;
       if FStream = nil then
         Exit(False);
-
       if (FFlush = nil) and (FCork = nil) then
         Exit(True);
-
       if Deadline.ElapsedMilliseconds >= 3000 then
       begin
         FError := 'PulseAudio control operation timed out';
@@ -487,12 +876,10 @@ procedure TPCMAudioBackendPulseAudio.Clear;
 begin
   if not FStarted then
     Exit;
-
   FApi.MainloopLock(FLoop);
   try
     if not UpdateLocked then
       Exit;
-
     // Keep the clock stopped between flush and the next Submit, even when
     // the application itself is in immediate-playback mode.
     CancelOperation(FCork);
@@ -503,7 +890,6 @@ begin
       FailLocked('pause before flush');
       Exit;
     end;
-
     FNativePaused := True;
     FFlushSuccess := False;
     FFlush := FApi.StreamFlush(FStream, FlushDone, Self);
@@ -517,7 +903,6 @@ begin
   finally
     FApi.MainloopUnlock(FLoop);
   end;
-
   // Wait only for the server's flush acknowledgement, never for queued audio
   // to play. A following Submit can immediately fill a fresh epoch.
   if FFlush <> nil then
@@ -529,21 +914,17 @@ begin
   Result := False;
   if not FStarted then
     Exit;
-
   FApi.MainloopLock(FLoop);
   try
     if not UpdateLocked then
       Exit;
-
     if FCork <> nil then
       Exit(FPaused = Value);
-
     if not Value and (FQueued = 0) then
     begin
       FPaused := False;
       Exit(True);
     end;
-
     FCorkSuccess := False;
     FCork := FApi.StreamCork(FStream, Ord(Value), CorkDone, Self);
     if FCork = nil then
@@ -563,18 +944,16 @@ end;
 
 procedure TPCMAudioBackendPulseAudio.Submit(const Samples: array of SmallInt; Count: Integer);
 begin
-  if (Count < 0) or (Count > FFormat.BlockFrames) or (Count > Length(Samples) div FFormat.Channels) then
+  if (Count < 0) or (Count > FFormat.BlockFrames) or
+    (Count > Length(Samples) div FFormat.Channels) then
     raise EArgumentOutOfRangeException.Create('Invalid audio frame count');
-
   if Count = 0 then
     Exit;
-
   if not FStarted then
   begin
     Inc(FDropped, Count);
     Exit;
   end;
-
   FApi.MainloopLock(FLoop);
   try
     if not UpdateLocked then
@@ -582,7 +961,6 @@ begin
       Inc(FDropped, Count);
       Exit;
     end;
-
     ReadPositionLocked;
     var ActualAttr := FApi.StreamBufferAttr(FStream);
     if ActualAttr = nil then
@@ -591,7 +969,6 @@ begin
       FailLocked('read buffer capacity');
       Exit;
     end;
-
     FCapacityBytes := ActualAttr.MaxLength;
     var Bytes := NativeUInt(Count) * Cardinal(FFormat.Channels) * SizeOf(SmallInt);
     var Writable := FApi.StreamWritableSize(FStream);
@@ -601,7 +978,6 @@ begin
       FailLocked('query writable size');
       Exit;
     end;
-
     // writable_size is the server's *request*, not its capacity. A corked
     // stream may request less than maxlength. Permit bounded preroll up to
     // the actual capacity while also counting each short block as a slot.
@@ -611,7 +987,6 @@ begin
       Inc(FDropped, Count);
       Exit;
     end;
-
     // A nil free callback makes libpulse copy the PCM before returning.
     var SeekMode := 0; // PA_SEEK_RELATIVE
     if FQueued = 0 then
@@ -622,7 +997,6 @@ begin
       FailLocked('write PCM');
       Exit;
     end;
-
     Inc(FSubmitted, Count);
     Inc(FEpochSubmitted, Count);
     FEnds[(FHead + FQueued) mod Length(FEnds)] := FEpochSubmitted;

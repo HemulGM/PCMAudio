@@ -62,21 +62,19 @@ begin
   FGuard := TCriticalSection.Create;
   FWake := TEvent.Create(nil, False, False, '');
   FFrameBytes := AudioFormat.Channels * SizeOf(SmallInt);
-
   // The extra silent space separates the logical queue from the native write
   // cursor. Logical capacity remains exactly BlockCount, including short blocks.
-  var Frames := Max(Int64(AudioFormat.SampleRate), Int64(AudioFormat.BlockFrames) * AudioFormat.BlockCount + AudioFormat.SampleRate div 5);
+  var Frames := Max(Int64(AudioFormat.SampleRate),
+    Int64(AudioFormat.BlockFrames) * AudioFormat.BlockCount + AudioFormat.SampleRate div 5);
   if Frames * FFrameBytes > DSBSIZE_MAX then
   begin
     FError := 'DirectSound buffer exceeds the native size limit';
     Exit;
   end;
-
   FBufferBytes := Frames * FFrameBytes;
   SetLength(FBlocks, AudioFormat.BlockCount);
   if not Check(DirectSoundCreate(nil, FDevice, nil), 'open device') then
     Exit;
-
   if Window = 0 then
     Window := GetDesktopWindow;
   if not Check(FDevice.SetCooperativeLevel(Window, DSSCL_NORMAL), 'set cooperative level') then
@@ -98,7 +96,6 @@ begin
   Desc.lpwfxFormat := @Format;
   if not Check(FDevice.CreateSoundBuffer(Desc, FBuffer, nil), 'create buffer') then
     Exit;
-
   if not ResetBuffer then
     Exit;
 
@@ -171,13 +168,11 @@ function TPCMAudioBackendDirectSound.WriteBuffer(Offset, Count: Cardinal; Data: 
 begin
   if Count = 0 then
     Exit(True);
-
   var Part1, Part2: Pointer;
   var Size1, Size2: DWORD;
   Result := Check(FBuffer.Lock(Offset, Count, @Part1, @Size1, @Part2, @Size2, 0), 'lock buffer');
   if not Result then
     Exit;
-
   if Data = nil then
   begin
     if Size1 > 0 then
@@ -213,37 +208,32 @@ procedure TPCMAudioBackendDirectSound.Service;
 begin
   if (FBuffer = nil) or not FRunning then
     Exit;
-
   var PlayCursor, WriteCursor: DWORD;
   if not Check(FBuffer.GetCurrentPosition(@PlayCursor, @WriteCursor), 'read position') then
     Exit;
-
   var Tick := GetTickCount64;
-
   // A whole missed revolution makes the hardware position ambiguous. Close
   // instead of reporting an invented playback position or replaying the ring.
-  if Tick - FLastTick >= UInt64(FBufferBytes) * 1000 div (UInt64(FFormat.SampleRate) * FFrameBytes) then
+  if Tick - FLastTick >= UInt64(FBufferBytes) * 1000 div
+    (UInt64(FFormat.SampleRate) * FFrameBytes) then
   begin
     Fail('playback service missed a buffer revolution', E_FAIL);
     Exit;
   end;
-
   var Delta := (UInt64(PlayCursor) + FBufferBytes - FLastCursor) mod FBufferBytes;
   Delta := Delta div FFrameBytes * FFrameBytes;
   var NewRead := FReadByte + Delta;
-  for var i := 0 to FQueued - 1 do
+  for var I := 0 to FQueued - 1 do
   begin
-    var First := Max(FReadByte, FBlocks[i].FirstByte);
-    var Last := Min(NewRead, FBlocks[i].EndByte);
+    var First := Max(FReadByte, FBlocks[I].FirstByte);
+    var Last := Min(NewRead, FBlocks[I].EndByte);
     if Last > First then
       Inc(FPlayed, (Last - First) div FFrameBytes);
   end;
-
   // Consumed data is behind the play cursor and must become silence before
   // the next revolution. This also handles variable-sized submissions.
   if not WriteBuffer(FLastCursor, Delta, nil) then
     Exit;
-
   FLastCursor := (UInt64(FLastCursor) + Delta) mod FBufferBytes;
   FSafeCursor := WriteCursor;
   FReadByte := NewRead;
@@ -251,8 +241,8 @@ begin
   while (FQueued > 0) and (FBlocks[0].EndByte <= FReadByte) do
   begin
     Dec(FQueued);
-    for var i := 0 to FQueued - 1 do
-      FBlocks[i] := FBlocks[i + 1];
+    for var I := 0 to FQueued - 1 do
+      FBlocks[I] := FBlocks[I + 1];
   end;
   if FQueued = 0 then
     ResetBuffer;
@@ -262,7 +252,6 @@ procedure TPCMAudioBackendDirectSound.StartPlayback;
 begin
   if (FBuffer = nil) or FRunning or FPaused or (FQueued = 0) then
     Exit;
-
   if Check(FBuffer.Play(0, 0, DSBPLAY_LOOPING), 'start playback') then
   begin
     FRunning := True;
@@ -276,7 +265,6 @@ begin
   try
     if FBuffer = nil then
       Exit;
-
     FQueued := 0;
     if ResetBuffer then
     begin
@@ -295,12 +283,10 @@ begin
     Service;
     if FBuffer = nil then
       Exit(False);
-
     if Value and FRunning then
     begin
       if not Check(FBuffer.Stop, 'pause playback') then
         Exit(False);
-
       FRunning := False;
     end;
     FPaused := Value;
@@ -314,12 +300,11 @@ end;
 
 procedure TPCMAudioBackendDirectSound.Submit(const Samples: array of SmallInt; Count: Integer);
 begin
-  if (Count < 0) or (Count > FFormat.BlockFrames) or (Count > Length(Samples) div FFormat.Channels) then
+  if (Count < 0) or (Count > FFormat.BlockFrames) or
+    (Count > Length(Samples) div FFormat.Channels) then
     raise EArgumentOutOfRangeException.Create('Invalid audio frame count');
-
   if Count = 0 then
     Exit;
-
   FGuard.Acquire;
   try
     Service;
@@ -328,12 +313,10 @@ begin
       Inc(FDropped, Count);
       Exit;
     end;
-
     var First := FWriteByte;
     if FRunning then
     begin
       var Safe := FReadByte + (UInt64(FSafeCursor) + FBufferBytes - FLastCursor) mod FBufferBytes;
-
       // Allow a small margin for the cursor to move during Lock/Unlock.
       Inc(Safe, UInt64(Max(1, FFormat.SampleRate div 500)) * FFrameBytes);
       Safe := (Safe + FFrameBytes - 1) div FFrameBytes * FFrameBytes;
@@ -345,13 +328,11 @@ begin
       Inc(FDropped, Count);
       Exit;
     end;
-
     if not WriteBuffer(First mod FBufferBytes, Bytes, @Samples[0]) then
     begin
       Inc(FDropped, Count);
       Exit;
     end;
-
     FBlocks[FQueued].FirstByte := First;
     FBlocks[FQueued].EndByte := First + Bytes;
     Inc(FQueued);
