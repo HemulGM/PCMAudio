@@ -16,6 +16,8 @@ type
   TAudioDevice = record
     EndpointId: string;
     Name: string;
+    // Optional identity shared by backends on the same host during enumeration.
+    HardwareId: string;
   end;
 
   TPCMAudioFormat = record

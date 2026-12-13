@@ -115,6 +115,8 @@ type
 
   TPulseListCallback = procedure(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
 
+  TPulseGetProperty = function(Properties: Pointer; Key: PAnsiChar): PAnsiChar; cdecl;
+
   TPulseStreamApi = record
     LoopNew: function: Pointer; cdecl;
     LoopFree: procedure(Loop: Pointer); cdecl;
@@ -124,6 +126,8 @@ type
     ContextDisconnect: procedure(Context: Pointer); cdecl;
     ContextUnref: procedure(Context: Pointer); cdecl;
     ContextConnect: function(Context: Pointer; Server: PAnsiChar; Flags: Cardinal; Spawn: Pointer): Integer; cdecl;
+    ContextIsLocal: function(Context: Pointer): Integer; cdecl;
+    GetProperty: TPulseGetProperty;
     ContextState, StreamState, OperationState: TPulseGetState;
     ListSinks, ListSources: function(Context: Pointer; Callback: TPulseListCallback; UserData: Pointer): Pointer; cdecl;
     OperationUnref: procedure(Operation: Pointer); cdecl;
@@ -173,7 +177,7 @@ function OpenPulseAudioPlayback(const Format: TPCMAudioFormat; const DeviceName:
 implementation
 
 uses
-  System.Classes, System.Diagnostics, System.Math;
+  System.Classes, System.Diagnostics, System.Math, PCM.Audio.Linux.Alsa;
 
 const
   PA_CONTEXT_NOAUTOSPAWN = 1;
@@ -191,6 +195,8 @@ const
   PA_OPERATION_CANCELLED = 2;
   PA_SEEK_RELATIVE = 0;
   PA_INVALID_INDEX = High(Cardinal);
+  PA_SINK_HARDWARE = $0004;
+  PA_SINK_NETWORK = $0008;
   OPEN_TIMEOUT_MS = 500;
 
 type
@@ -204,9 +210,10 @@ type
     Description: PAnsiChar;
   end;
 
-  PPulseSourceInfo = ^TPulseSourceInfo;
+  PPulseDeviceDetails = ^TPulseDeviceDetails;
 
-  TPulseSourceInfo = record
+  // ABI prefix shared by pa_source_info and pa_sink_info.
+  TPulseDeviceDetails = record
     Device: TPulseDeviceInfo;
     SampleSpec: TPulseSampleSpec;
     ChannelMap: record
@@ -219,7 +226,18 @@ type
       Values: array[0..31] of Cardinal;
     end;
     Mute: Integer;
-    MonitorOfSink: Cardinal;
+    MonitorIndex: Cardinal;
+  end;
+
+  PPulseSinkInfo = ^TPulseSinkInfo;
+
+  TPulseSinkInfo = record
+    Details: TPulseDeviceDetails;
+    MonitorSourceName: PAnsiChar;
+    Latency: UInt64;
+    Driver: PAnsiChar;
+    Flags: Cardinal;
+    Properties: Pointer;
   end;
 
   PPulseDeviceList = ^TPulseDeviceList;
@@ -227,33 +245,71 @@ type
   TPulseDeviceList = record
     Devices: TArray<TAudioDevice>;
     Complete: Boolean;
+    GetProperty: TPulseGetProperty;
   end;
 
-procedure CollectSink(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
+procedure CollectDevice(List: PPulseDeviceList; Info: PPulseDeviceInfo; EndOfList: Integer; const HardwareId: string);
 begin
-  var List := PPulseDeviceList(UserData);
   if EndOfList <> 0 then
   begin
     List.Complete := EndOfList > 0;
     Exit;
   end;
-  var Sink := PPulseDeviceInfo(Info);
-  if (Sink = nil) or (Sink.Name = nil) then
+  if (Info = nil) or (Info.Name = nil) then
     Exit;
   var Device: TAudioDevice;
-  Device.EndpointId := PULSE_ENDPOINT_PREFIX + string(UTF8String(Sink.Name));
-  Device.Name := string(UTF8String(Sink.Description));
+  Device.EndpointId := PULSE_ENDPOINT_PREFIX + string(UTF8String(Info.Name));
+  Device.Name := string(UTF8String(Info.Description));
   if Device.Name = '' then
-    Device.Name := string(UTF8String(Sink.Name));
+    Device.Name := string(UTF8String(Info.Name));
   Device.Name := Device.Name + ' (PulseAudio)';
+  Device.HardwareId := HardwareId;
   List.Devices := List.Devices + [Device];
+end;
+
+function SinkHardwareId(Sink: PPulseSinkInfo; GetProperty: TPulseGetProperty): string;
+var
+  Card, Device: Integer;
+
+  function ReadProperty(Key: PAnsiChar): string;
+  begin
+    Result := string(UTF8String(GetProperty(Sink.Properties, Key)));
+  end;
+
+begin
+  Result := '';
+  if not Assigned(GetProperty) or (Sink.Properties = nil) or
+    ((Sink.Flags and (PA_SINK_HARDWARE or PA_SINK_NETWORK)) <> PA_SINK_HARDWARE) then
+    Exit;
+
+  var CardName := ReadProperty('api.alsa.pcm.card');
+  var DeviceName := ReadProperty('api.alsa.pcm.device');
+  var Subdevice := ReadProperty('api.alsa.pcm.subdevice');
+  if (CardName = '') or (DeviceName = '') then
+  begin
+    CardName := ReadProperty('alsa.card');
+    DeviceName := ReadProperty('alsa.device');
+    Subdevice := ReadProperty('alsa.subdevice');
+  end;
+  if ((Subdevice = '') or (Subdevice = '0')) and TryStrToInt(CardName, Card) and
+    TryStrToInt(DeviceName, Device) then
+    Result := AlsaHardwareId(Card, Device);
+end;
+
+procedure CollectSink(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
+begin
+  var List := PPulseDeviceList(UserData);
+  var HardwareId := '';
+  if (EndOfList = 0) and (Info <> nil) then
+    HardwareId := SinkHardwareId(PPulseSinkInfo(Info), List.GetProperty);
+  CollectDevice(List, PPulseDeviceInfo(Info), EndOfList, HardwareId);
 end;
 
 procedure CollectSource(Context, Info: Pointer; EndOfList: Integer; UserData: Pointer); cdecl;
 begin
-  if (EndOfList = 0) and ((Info = nil) or (PPulseSourceInfo(Info).MonitorOfSink <> PA_INVALID_INDEX)) then
+  if (EndOfList = 0) and ((Info = nil) or (PPulseDeviceDetails(Info).MonitorIndex <> PA_INVALID_INDEX)) then
     Exit;
-  CollectSink(Context, Info, EndOfList, UserData);
+  CollectDevice(PPulseDeviceList(UserData), PPulseDeviceInfo(Info), EndOfList, '');
 end;
 
 procedure TPulseAudioStream.LoadApi;
@@ -277,6 +333,8 @@ begin
   @FApi.ContextDisconnect := Symbol('pa_context_disconnect');
   @FApi.ContextUnref := Symbol('pa_context_unref');
   @FApi.ContextConnect := Symbol('pa_context_connect');
+  @FApi.ContextIsLocal := Symbol('pa_context_is_local');
+  @FApi.GetProperty := Symbol('pa_proplist_gets');
   @FApi.ContextState := Symbol('pa_context_get_state');
   @FApi.StreamState := Symbol('pa_stream_get_state');
   @FApi.OperationState := Symbol('pa_operation_get_state');
@@ -370,7 +428,11 @@ begin
   if Kind = TAudioDeviceKind.Capture then
     Operation := FApi.ListSources(FContext, CollectSource, @List)
   else
+  begin
+    if FApi.ContextIsLocal(FContext) = 1 then
+      List.GetProperty := FApi.GetProperty;
     Operation := FApi.ListSinks(FContext, CollectSink, @List);
+  end;
   if Operation = nil then
     Exit;
   try

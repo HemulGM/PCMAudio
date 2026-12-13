@@ -51,6 +51,8 @@ function LoadAlsa(out Api: TAlsaApi; out Module: HMODULE; out Error: string): Bo
 
 function ListAlsaAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 
+function AlsaHardwareId(Card, Device: Integer): string;
+
 type
   TPCMAudioBackendLinux = class(TPCMAudioBackendBase, IPCMAudioBackend)
   private
@@ -146,11 +148,19 @@ begin
   Result := TPCMAudioBackendLinux.ListDevices(Kind);
 end;
 
+function AlsaHardwareId(Card, Device: Integer): string;
+begin
+  Result := '';
+  if (Card >= 0) and (Device >= 0) then
+    Result := IntToStr(Card) + ':' + IntToStr(Device);
+end;
+
 class function TPCMAudioBackendLinux.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
 var
   GetHints: function(Card: Integer; InterfaceName: PAnsiChar; out Hints: PPointer): Integer; cdecl;
   GetHint: function(Hint: Pointer; Key: PAnsiChar): PAnsiChar; cdecl;
   FreeHints: function(Hints: PPointer): Integer; cdecl;
+  GetCardIndex: function(Name: PAnsiChar): Integer; cdecl;
 
   function ReadHint(Hint: Pointer; Key: PAnsiChar): string;
   begin
@@ -162,6 +172,35 @@ var
     end;
   end;
 
+  function HardwareId(const Name: string): string;
+  begin
+    Result := '';
+    // ALSA also lists named plugins such as front, hdmi and dmix, which can
+    // change routing or stream behavior. Only pair explicit hardware PCMs.
+    if not Name.StartsWith('plughw:') then
+      Exit;
+    var Address := Name.Substring(Length('plughw:')).Split([',']);
+    if Length(Address) <> 2 then
+      Exit;
+    var CardName := Address[0];
+    var DeviceNumber := Address[1];
+    if CardName.StartsWith('CARD=') and DeviceNumber.StartsWith('DEV=') then
+    begin
+      CardName := CardName.Substring(Length('CARD='));
+      DeviceNumber := DeviceNumber.Substring(Length('DEV='));
+    end;
+    var Card, Device: Integer;
+    if (CardName = '') or CardName.Contains('=') or not TryStrToInt(DeviceNumber, Device) then
+      Exit;
+    if not TryStrToInt(CardName, Card) then
+    begin
+      if not Assigned(GetCardIndex) then
+        Exit;
+      Card := GetCardIndex(PAnsiChar(UTF8String(CardName)));
+    end;
+    Result := AlsaHardwareId(Card, Device);
+  end;
+
 begin
   Result := nil;
   var Module := LoadLibrary(ALSA_LIBRARY);
@@ -171,6 +210,7 @@ begin
     @GetHints := GetProcAddress(Module, 'snd_device_name_hint');
     @GetHint := GetProcAddress(Module, 'snd_device_name_get_hint');
     @FreeHints := GetProcAddress(Module, 'snd_device_name_free_hint');
+    @GetCardIndex := GetProcAddress(Module, 'snd_card_get_index');
     if not (Assigned(GetHints) and Assigned(GetHint) and Assigned(FreeHints)) then
       Exit;
     var Hints: PPointer := nil;
@@ -213,6 +253,8 @@ begin
         if Device.Name = '' then
           Device.Name := DeviceName;
         Device.Name := Device.Name + ' (ALSA)';
+        if Kind = TAudioDeviceKind.Playback then
+          Device.HardwareId := HardwareId(DeviceName);
         Result := Result + [Device];
       end;
     finally

@@ -57,16 +57,34 @@ type
     function GetError: string;
   end;
 
+function DirectSoundEndpointId(const EndpointId: string): string;
+
 implementation
 
 uses
-  System.Math, Winapi.MMSystem;
+  System.Math, Winapi.ActiveX, Winapi.MMSystem, Winapi.PropSys;
 
 const
   LOAD_LIBRARY_SEARCH_SYSTEM32 = $00000800;
   DIRECTSOUND_ENDPOINT_PREFIX = 'dsound:';
+  CLSID_MMDeviceEnumerator: TGUID = '{BCDE0395-E52F-467C-8E3D-C4579291692E}';
+  PKEY_AudioEndpoint_GUID: TPropertyKey = (
+      fmtid: '{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}'; pid: 4);
 
 type
+  IMMDevice = interface(IUnknown)
+    ['{D666063F-1587-4E43-81F1-B948E807363F}']
+    function Activate(const IID: TGUID; ClassContext: DWORD; ActivationParams: PPropVariant; out Instance): HRESULT; stdcall;
+    function OpenPropertyStore(Access: DWORD; out Properties: IPropertyStore): HRESULT; stdcall;
+  end;
+
+  IMMDeviceEnumerator = interface(IUnknown)
+    ['{A95664D2-9614-4F35-A746-DE8DB63617E6}']
+    function EnumAudioEndpoints(Flow: Integer; StateMask: DWORD; out Devices: IUnknown): HRESULT; stdcall;
+    function GetDefaultAudioEndpoint(Flow, Role: Integer; out Device: IMMDevice): HRESULT; stdcall;
+    function GetDevice(Id: PWideChar; out Device: IMMDevice): HRESULT; stdcall;
+  end;
+
   TDirectSoundCreate = function(DeviceGuid: PGUID; out Sound: IDirectSound; Outer: IUnknown): HRESULT; stdcall;
 
   TDirectSoundEnumerate = function(Callback: TDSEnumCallbackW; Context: Pointer): HRESULT; stdcall;
@@ -74,6 +92,47 @@ type
   PAudioDeviceArray = ^TAudioDeviceArray;
 
   TAudioDeviceArray = TArray<TAudioDevice>;
+
+function DirectSoundEndpointId(const EndpointId: string): string;
+var
+  Enumerator: IMMDeviceEnumerator;
+  Device: IMMDevice;
+  Properties: IPropertyStore;
+  Value: TPropVariant;
+begin
+  if EndpointId.StartsWith(DIRECTSOUND_ENDPOINT_PREFIX, True) then
+    Exit(EndpointId);
+  Result := '';
+  if EndpointId = '' then
+    Exit;
+
+  // The WaveOut function-instance ID is also the MMDevice endpoint ID.
+  var InitResult := CoInitializeEx(nil, COINIT_MULTITHREADED);
+  if Failed(InitResult) and (InitResult <> RPC_E_CHANGED_MODE) then
+    Exit;
+  try
+    if Failed(CoCreateInstance(CLSID_MMDeviceEnumerator, nil, CLSCTX_INPROC_SERVER,
+        IMMDeviceEnumerator, Enumerator)) or
+      Failed(Enumerator.GetDevice(PWideChar(EndpointId), Device)) or
+      Failed(Device.OpenPropertyStore(STGM_READ, Properties)) then
+      Exit;
+
+    Value := Default(TPropVariant);
+    try
+      if Succeeded(Properties.GetValue(PKEY_AudioEndpoint_GUID, Value)) and
+        (Value.vt = VT_LPWSTR) and (Value.pwszVal <> nil) and (Value.pwszVal^ <> #0) then
+        Result := DIRECTSOUND_ENDPOINT_PREFIX + string(Value.pwszVal);
+    finally
+      PropVariantClear(Value);
+    end;
+  finally
+    Properties := nil;
+    Device := nil;
+    Enumerator := nil;
+    if Succeeded(InitResult) then
+      CoUninitialize;
+  end;
+end;
 
 function AppendDirectSoundDevice(DeviceGuid: PGUID; Description, ModuleName: PWideChar; Context: Pointer): BOOL; stdcall;
 begin
@@ -109,7 +168,7 @@ end;
 
 class function TPCMAudioBackendDirectSound.MatchesEndpoint(const EndpointId: string): Boolean;
 begin
-  Result := EndpointId.StartsWith(DIRECTSOUND_ENDPOINT_PREFIX, True);
+  Result := DirectSoundEndpointId(EndpointId) <> '';
 end;
 
 class function TPCMAudioBackendDirectSound.ListDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
@@ -143,10 +202,14 @@ begin
   AudioFormat.Validate;
   if EndpointId <> '' then
   begin
+    var SoundEndpoint := DirectSoundEndpointId(EndpointId);
+    if SoundEndpoint = '' then
+    begin
+      FError := 'DirectSound endpoint is unavailable: ' + EndpointId;
+      Exit;
+    end;
     try
-      if not MatchesEndpoint(EndpointId) then
-        raise EConvertError.Create('Missing DirectSound endpoint prefix');
-      DeviceGuid := StringToGUID(EndpointId.Substring(Length(DIRECTSOUND_ENDPOINT_PREFIX)));
+      DeviceGuid := StringToGUID(SoundEndpoint.Substring(Length(DIRECTSOUND_ENDPOINT_PREFIX)));
       Device := @DeviceGuid;
     except
       on E: EConvertError do

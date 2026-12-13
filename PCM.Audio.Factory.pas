@@ -18,12 +18,18 @@ function CreatePlatformPCMAudioBackend(const Format: TPCMAudioFormat; Usage: TPC
 
 function PlatformSupportsAudioDeviceSelection: Boolean;
 
-function ListPlatformAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+function ListPlatformAudioDevices(Kind: TAudioDeviceKind; const Selected: string = ''): TArray<TAudioDevice>;
 
 implementation
 
 uses
-  System.TypInfo, PCM.Audio.Null, PCM.Audio.Platform;
+  System.SysUtils, System.TypInfo, PCM.Audio.Null, PCM.Audio.Platform
+  {$IF Defined(MSWINDOWS)}
+    , PCM.Audio.Windows.MMSystem, PCM.Audio.Windows.DirectSound
+  {$ELSEIF Defined(LINUX) and not Defined(ANDROID)}
+    , PCM.Audio.Linux.PulseAudio, PCM.Audio.Linux.Alsa
+  {$ENDIF}
+;
 
 function SupportedPCMAudioBackends: TPCMAudioBackendKinds;
 begin
@@ -40,8 +46,85 @@ begin
   Result := False;
 end;
 
-function ListPlatformAudioDevices(Kind: TAudioDeviceKind): TArray<TAudioDevice>;
+{$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+function UniqueHardwareMatch(const Devices: TArray<TAudioDevice>; const HardwareId: string): Integer;
 begin
+  Result := -1;
+  if HardwareId = '' then
+    Exit;
+  for var Index := 0 to High(Devices) do
+    if SameText(Devices[Index].HardwareId, HardwareId) then
+    begin
+      if Result >= 0 then
+        Exit(-1);
+      Result := Index;
+    end;
+end;
+
+function SamePlaybackEndpoint(const Left, Right: string): Boolean;
+begin
+  {$IFDEF MSWINDOWS}
+  Result := SameText(Left, Right);
+  {$ELSE}
+  Result := Left = Right;
+  {$ENDIF}
+end;
+
+function ListPlaybackDevices(const Selected: string; out Alternate: string): TArray<TAudioDevice>;
+var
+  Primary, Secondary: TArray<TAudioDevice>;
+begin
+  {$IFDEF MSWINDOWS}
+  Primary := ListWaveAudioDevices(TAudioDeviceKind.Playback);
+  Secondary := TPCMAudioBackendDirectSound.ListDevices(TAudioDeviceKind.Playback);
+  if Length(Secondary) > 0 then
+  begin
+    for var Index := 0 to High(Primary) do
+      Primary[Index].HardwareId := DirectSoundEndpointId(Primary[Index].EndpointId);
+    for var Index := 0 to High(Secondary) do
+      Secondary[Index].HardwareId := Secondary[Index].EndpointId;
+  end;
+  {$ELSE}
+  Primary := ListPulseAudioDevices(TAudioDeviceKind.Playback);
+  Secondary := ListAlsaAudioDevices(TAudioDeviceKind.Playback);
+  {$ENDIF}
+
+  Alternate := '';
+  Result := Copy(Primary);
+  for var Index := 0 to High(Primary) do
+  begin
+    var HardwareId := Primary[Index].HardwareId;
+    if UniqueHardwareMatch(Primary, HardwareId) <> Index then
+      Continue;
+    var Match := UniqueHardwareMatch(Secondary, HardwareId);
+    if Match < 0 then
+      Continue;
+
+    var SecondaryId := Secondary[Match].EndpointId;
+    if SamePlaybackEndpoint(Selected, SecondaryId) then
+    begin
+      Alternate := Primary[Index].EndpointId;
+      Result[Index].EndpointId := Selected;
+    end
+    else if SamePlaybackEndpoint(Selected, Primary[Index].EndpointId) then
+      Alternate := SecondaryId;
+    Secondary[Match].EndpointId := '';
+  end;
+  for var Device in Secondary do
+    if Device.EndpointId <> '' then
+      Result := Result + [Device];
+end;
+{$ENDIF}
+
+function ListPlatformAudioDevices(Kind: TAudioDeviceKind; const Selected: string): TArray<TAudioDevice>;
+begin
+  {$IF Defined(MSWINDOWS) or (Defined(LINUX) and not Defined(ANDROID))}
+  if Kind = TAudioDeviceKind.Playback then
+  begin
+    var Alternate: string;
+    Exit(ListPlaybackDevices(Selected, Alternate));
+  end;
+  {$ENDIF}
   Result := nil;
   for var Backend in PlatformAudioBackends do
     Result := Result + Backend.ListDevices(Kind);
@@ -93,6 +176,19 @@ begin
         Break; // The preferred endpoint disappeared. Try the defaults.
       end;
 
+  {$IF Defined(LINUX) and not Defined(ANDROID)}
+  if (EndpointId <> '') and (Kind in [TPCMAudioBackendKind.ALSA, TPCMAudioBackendKind.PulseAudio]) and
+    (Kind in Choices) and not Backends[Kind].MatchesEndpoint(EndpointId) then
+  begin
+    // The device choice can refer to the same PCM under the other backend.
+    var Alternate: string;
+    ListPlaybackDevices(EndpointId, Alternate);
+    if (Alternate <> '') and Backends[Kind].MatchesEndpoint(Alternate) and
+      TryOpen(Kind, Alternate, Result) then
+      Exit;
+  end;
+  {$ENDIF}
+
   for Candidate in Choices do
     if TryOpen(Candidate, '', Result) then
       Exit;
@@ -129,3 +225,4 @@ begin
 end;
 
 end.
+
